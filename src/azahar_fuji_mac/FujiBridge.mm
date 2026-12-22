@@ -1,0 +1,4137 @@
+// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
+// Licensed under GPLv2 or any later version
+// Refer to the misc/licenses/gplv2.txt file included.
+
+#import <AppKit/AppKit.h>
+#include <algorithm>
+#include "core/savestate.h"
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <clocale>
+#include <cmath>
+#include <condition_variable>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+#ifdef HAVE_SDL2
+#include <SDL.h>
+#endif
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
+#include "azahar_fuji_mac/FujiApplets.h"
+#include "azahar_fuji_mac/FujiBridge.h"
+#include "azahar_fuji_mac/FujiBridgeInternal.h"
+#include "azahar_fuji_mac/FujiEmuWindow.h"
+#include "azahar_fuji_mac/FujiGameController.h"
+#ifdef HAVE_COREAUDIO
+#include <CoreAudio/CoreAudio.h>
+#include "audio_core/coreaudio_sink.h"
+#endif
+#include "audio_core/sink_details.h"
+#include "audio_core/input_details.h"
+#include "audio_core/cubeb_sink.h"
+#include "common/apple_authorization.h"
+#include "common/file_derived.h"
+#include "common/file_util.h"
+#include "core/hle/service/am/am.h"
+#include "common/logging/backend.h"
+#include "common/logging/log.h"
+#include "common/microprofile.h"
+#include "common/param_package.h"
+#include "common/scope_exit.h"
+#include "common/settings.h"
+#include "video_core/sora_present.h"
+#include "video_core/sora_graphics.h"
+#include "video_core/sora_texture_cache.h"
+#include "video_core/sora_inspector.h"
+#include "video_core/texture/texture_decode.h"
+#include "common/string_util.h"
+#include "common/thread.h"
+#include "core/core.h"
+#include "core/file_sys/archive_extsavedata.h"
+#include "core/file_sys/archive_source_sd_savedata.h"
+#include "core/frontend/applets/default_applets.h"
+#include "core/frontend/framebuffer_layout.h"
+#include "core/frontend/image_interface.h"
+#include "core/hle/service/am/am.h"
+#include "core/hle/service/apt/applet_manager.h"
+#include "core/hle/service/apt/apt.h"
+#include "core/hle/service/cfg/cfg.h"
+#include "core/hle/service/hid/hid.h"
+#include "core/hle/service/ptm/ptm.h"
+#include "core/hle/service/service.h"
+#include "core/loader/loader.h"
+#include "input_common/keyboard.h"
+#include "input_common/main.h"
+#include "input_common/guest_focus.h"
+#include "video_core/custom_textures/custom_tex_manager.h"
+#include "video_core/gpu.h"
+#include "video_core/renderer_base.h"
+
+NSNotificationName const FujiEmulationDidStopNotification = @"FujiEmulationDidStopNotification";
+NSNotificationName const FujiAudioDevicesDidChangeNotification =
+    @"FujiAudioDevicesDidChangeNotification";
+NSErrorDomain const FujiScreenshotErrorDomain = @"io.github.azahar-fuji.screenshot";
+
+namespace {
+
+// Normalized macOS ANSI virtual key codes matching `NSEvent.keyCode`.
+constexpr int kMacKeyA = 0x00;
+constexpr int kMacKeyS = 0x01;
+constexpr int kMacKeyD = 0x02;
+constexpr int kMacKeyF = 0x03;
+constexpr int kMacKeyH = 0x04;
+constexpr int kMacKeyG = 0x05;
+constexpr int kMacKeyZ = 0x06;
+constexpr int kMacKeyX = 0x07;
+constexpr int kMacKeyQ = 0x0C;
+constexpr int kMacKeyW = 0x0D;
+constexpr int kMacKeyE = 0x0E;
+constexpr int kMacKeyT = 0x11;
+constexpr int kMacKey1 = 0x12;
+constexpr int kMacKey2 = 0x13;
+constexpr int kMacKeyI = 0x22;
+constexpr int kMacKeyReturn = 0x24;
+constexpr int kMacKeyL = 0x25;
+constexpr int kMacKeyJ = 0x26;
+constexpr int kMacKeyK = 0x28;
+constexpr int kMacKeySpace = 0x31;
+constexpr int kMacKeyShift = 0x38;
+constexpr int kMacKeyRightShift = 0x3C;
+constexpr int kMacKeyKeypadEnter = 0x4C;
+constexpr int kMacKeyLeftArrow = 0x7B;
+constexpr int kMacKeyRightArrow = 0x7C;
+constexpr int kMacKeyDownArrow = 0x7D;
+constexpr int kMacKeyUpArrow = 0x7E;
+
+int TranslateMacKeyCode(uint16_t raw_key_code) {
+    switch (raw_key_code) {
+    case kMacKeyRightShift:
+        return kMacKeyShift;
+    case kMacKeyKeypadEnter:
+        return kMacKeyReturn;
+    default:
+        return static_cast<int>(raw_key_code);
+    }
+}
+
+struct ControlDescriptor {
+    const char* control_id;
+    const char* display_name;
+    uint16_t default_key_code;
+    Settings::NativeButton::Values native_button;
+    const char* analog_dir; // Non-null only for Circle Pad directions
+};
+
+constexpr std::array<ControlDescriptor, 19> kControlDescriptors{{
+    {"button_a", "A", kMacKeyX, Settings::NativeButton::A, nullptr},
+    {"button_b", "B", kMacKeyZ, Settings::NativeButton::B, nullptr},
+    {"button_x", "X", kMacKeyS, Settings::NativeButton::X, nullptr},
+    {"button_y", "Y", kMacKeyA, Settings::NativeButton::Y, nullptr},
+    {"button_l", "L", kMacKeyQ, Settings::NativeButton::L, nullptr},
+    {"button_r", "R", kMacKeyE, Settings::NativeButton::R, nullptr},
+    {"button_zl", "ZL", kMacKey1, Settings::NativeButton::ZL, nullptr},
+    {"button_zr", "ZR", kMacKey2, Settings::NativeButton::ZR, nullptr},
+    {"circle_up", "Circle Pad Up", kMacKeyUpArrow, Settings::NativeButton::NumButtons, "up"},
+    {"circle_down", "Circle Pad Down", kMacKeyDownArrow, Settings::NativeButton::NumButtons, "down"},
+    {"circle_left", "Circle Pad Left", kMacKeyLeftArrow, Settings::NativeButton::NumButtons, "left"},
+    {"circle_right", "Circle Pad Right", kMacKeyRightArrow, Settings::NativeButton::NumButtons, "right"},
+    {"button_up", "D-Pad Up", kMacKeyI, Settings::NativeButton::Up, nullptr},
+    {"button_down", "D-Pad Down", kMacKeyK, Settings::NativeButton::Down, nullptr},
+    {"button_left", "D-Pad Left", kMacKeyJ, Settings::NativeButton::Left, nullptr},
+    {"button_right", "D-Pad Right", kMacKeyL, Settings::NativeButton::Right, nullptr},
+    {"button_start", "Start", kMacKeyReturn, Settings::NativeButton::Start, nullptr},
+    {"button_select", "Select", kMacKeyShift, Settings::NativeButton::Select, nullptr},
+    {"button_home", "Home", kMacKeyW, Settings::NativeButton::Home, nullptr},
+}};
+
+const ControlDescriptor* FindControlDescriptor(std::string_view control_id) {
+    for (const auto& desc : kControlDescriptors) {
+        if (control_id == desc.control_id) {
+            return &desc;
+        }
+    }
+    return nullptr;
+}
+
+std::string MacKeyCodeToDisplayString(uint16_t raw_key_code) {
+    const int code = TranslateMacKeyCode(raw_key_code);
+    switch (code) {
+    case 0x00: return "A";
+    case 0x01: return "S";
+    case 0x02: return "D";
+    case 0x03: return "F";
+    case 0x04: return "H";
+    case 0x05: return "G";
+    case 0x06: return "Z";
+    case 0x07: return "X";
+    case 0x08: return "C";
+    case 0x09: return "V";
+    case 0x0B: return "B";
+    case 0x0C: return "Q";
+    case 0x0D: return "W";
+    case 0x0E: return "E";
+    case 0x0F: return "R";
+    case 0x10: return "Y";
+    case 0x11: return "T";
+    case 0x12: return "1";
+    case 0x13: return "2";
+    case 0x14: return "3";
+    case 0x15: return "4";
+    case 0x16: return "6";
+    case 0x17: return "5";
+    case 0x18: return "=";
+    case 0x19: return "9";
+    case 0x1A: return "7";
+    case 0x1B: return "-";
+    case 0x1C: return "8";
+    case 0x1D: return "0";
+    case 0x1E: return "]";
+    case 0x1F: return "O";
+    case 0x20: return "U";
+    case 0x21: return "[";
+    case 0x22: return "I";
+    case 0x23: return "P";
+    case 0x24: return "↩ Return";
+    case 0x25: return "L";
+    case 0x26: return "J";
+    case 0x27: return "'";
+    case 0x28: return "K";
+    case 0x29: return ";";
+    case 0x2A: return "\\";
+    case 0x2B: return ",";
+    case 0x2C: return "/";
+    case 0x2D: return "N";
+    case 0x2E: return "M";
+    case 0x2F: return ".";
+    case 0x30: return "⇥ Tab";
+    case 0x31: return "␣ Space";
+    case 0x32: return "`";
+    case 0x33: return "⌫ Delete";
+    case 0x35: return "Esc";
+    case 0x38: return "⇧ Shift";
+    case 0x39: return "⇪ Caps";
+    case 0x3A:
+    case 0x3D: return "⌥ Option";
+    case 0x3B:
+    case 0x3E: return "⌃ Ctrl";
+    case 0x52: return "Num 0";
+    case 0x53: return "Num 1";
+    case 0x54: return "Num 2";
+    case 0x55: return "Num 3";
+    case 0x56: return "Num 4";
+    case 0x57: return "Num 5";
+    case 0x58: return "Num 6";
+    case 0x59: return "Num 7";
+    case 0x5B: return "Num 8";
+    case 0x5C: return "Num 9";
+    case 0x7A: return "F1";
+    case 0x78: return "F2";
+    case 0x63: return "F3";
+    case 0x76: return "F4";
+    case 0x60: return "F5";
+    case 0x61: return "F6";
+    case 0x62: return "F7";
+    case 0x64: return "F8";
+    case 0x65: return "F9";
+    case 0x6D: return "F10";
+    case 0x67: return "F11";
+    case 0x6F: return "F12";
+    case 0x7B: return "←";
+    case 0x7C: return "→";
+    case 0x7D: return "↓";
+    case 0x7E: return "↑";
+    default:
+        return fmt::format("Key 0x{:02X}", code);
+    }
+}
+
+std::string PrettifyGamepadText(std::string raw) {
+    if (raw.empty() || raw == "[not set]" || raw == "[unknown]" || raw == "[unused]") {
+        return "—";
+    }
+    if (raw == "LeftY-") return "L-Stick ↑";
+    if (raw == "LeftY+") return "L-Stick ↓";
+    if (raw == "LeftX-") return "L-Stick ←";
+    if (raw == "LeftX+") return "L-Stick →";
+    return raw;
+}
+
+uint16_t LookupKeyCode(const std::unordered_map<std::string, uint16_t>& key_bindings,
+                       std::string_view control_id, uint16_t fallback) {
+    if (const auto it = key_bindings.find(std::string(control_id)); it != key_bindings.end()) {
+        return it->second;
+    }
+    return fallback;
+}
+
+Settings::InputProfile BuildKeyboardProfile(
+    const std::unordered_map<std::string, uint16_t>& key_bindings) {
+    Settings::InputProfile profile{};
+    profile.name = "Keyboard";
+    for (const auto& desc : kControlDescriptors) {
+        if (desc.native_button < Settings::NativeButton::NumButtons) {
+            const uint16_t key_code = LookupKeyCode(key_bindings, desc.control_id, desc.default_key_code);
+            profile.buttons[desc.native_button] =
+                InputCommon::GenerateKeyboardParam(TranslateMacKeyCode(key_code));
+        }
+    }
+
+    const int up_key = TranslateMacKeyCode(LookupKeyCode(key_bindings, "circle_up", kMacKeyUpArrow));
+    const int down_key = TranslateMacKeyCode(LookupKeyCode(key_bindings, "circle_down", kMacKeyDownArrow));
+    const int left_key = TranslateMacKeyCode(LookupKeyCode(key_bindings, "circle_left", kMacKeyLeftArrow));
+    const int right_key = TranslateMacKeyCode(LookupKeyCode(key_bindings, "circle_right", kMacKeyRightArrow));
+    profile.analogs[Settings::NativeAnalog::CirclePad] = InputCommon::GenerateAnalogParamFromKeys(
+        up_key, down_key, left_key, right_key, kMacKeySpace, 0.5f);
+    profile.analogs[Settings::NativeAnalog::CStick] = InputCommon::GenerateAnalogParamFromKeys(
+        kMacKeyT, kMacKeyG, kMacKeyF, kMacKeyH, kMacKeyD, 0.5f);
+
+    profile.motion_device = "engine:motion_emu";
+    profile.touch_device = "engine:emu_window";
+    profile.use_touchpad = false;
+    profile.use_touch_from_button = false;
+    return profile;
+}
+
+#ifdef HAVE_SDL2
+std::string MakeSDLAxisButtonParam(const std::string& guid, int axis, const char* direction,
+                                   const char* threshold) {
+    Common::ParamPackage param{
+        {"engine", "sdl"},
+        {"guid", guid},
+        {"port", "0"},
+        {"api", "controller"},
+        {"axis", std::to_string(axis)},
+        {"direction", direction},
+        {"threshold", threshold},
+    };
+    return param.Serialize();
+}
+#endif
+
+bool TryBuildSDLGamepadProfile(
+    const std::unordered_map<std::string, std::string>& gamepad_overrides,
+    Settings::InputProfile& out_profile) {
+#ifdef HAVE_SDL2
+    SDL_LockJoysticks();
+    SCOPE_EXIT({ SDL_UnlockJoysticks(); });
+
+    const int num_joysticks = SDL_NumJoysticks();
+    for (int idx = 0; idx < num_joysticks; ++idx) {
+        if (!SDL_IsGameController(idx)) {
+            continue;
+        }
+        const SDL_JoystickGUID guid = SDL_JoystickGetDeviceGUID(idx);
+        char guid_buf[33]{};
+        SDL_JoystickGetGUIDString(guid, guid_buf, sizeof(guid_buf));
+        const std::string guid_str(guid_buf);
+
+        // Seed button query using right face button ('B' in Xbox layout = standard physical right
+        // button mapping to 3DS 'A').
+        Common::ParamPackage seed{
+            {"engine", "sdl"},
+            {"guid", guid_str},
+            {"port", "0"},
+            {"api", "controller"},
+            {"button", std::to_string(SDL_CONTROLLER_BUTTON_B)},
+        };
+
+        out_profile = Settings::InputProfile{};
+        out_profile.name = "SDL Gamepad";
+        for (int b = 0; b < Settings::NativeButton::NumButtons; ++b) {
+            const auto bound = InputCommon::GetControllerButtonBinds(seed, b);
+            out_profile.buttons[static_cast<std::size_t>(b)] =
+                bound.Has("engine") ? bound.Serialize() : std::string{};
+        }
+        for (int a = 0; a < Settings::NativeAnalog::NumAnalogs; ++a) {
+            const auto bound = InputCommon::GetControllerAnalogBinds(seed, a);
+            out_profile.analogs[static_cast<std::size_t>(a)] =
+                bound.Has("engine") ? bound.Serialize() : std::string{};
+        }
+
+        // Apply custom gamepad button overrides if configured.
+        bool has_circle_override = false;
+        for (const auto& desc : kControlDescriptors) {
+            const auto it = gamepad_overrides.find(desc.control_id);
+            if (it == gamepad_overrides.end() || it->second.empty()) {
+                continue;
+            }
+            if (desc.native_button < Settings::NativeButton::NumButtons) {
+                out_profile.buttons[desc.native_button] = it->second;
+            } else if (desc.analog_dir != nullptr) {
+                has_circle_override = true;
+            }
+        }
+
+        if (has_circle_override) {
+            auto dir_param = [&](const char* cid, int fallback_axis, const char* fallback_dir,
+                                 const char* fallback_threshold) -> std::string {
+                if (const auto it = gamepad_overrides.find(cid);
+                    it != gamepad_overrides.end() && !it->second.empty()) {
+                    return it->second;
+                }
+                return MakeSDLAxisButtonParam(guid_str, fallback_axis, fallback_dir,
+                                              fallback_threshold);
+            };
+            Common::ParamPackage circle_pkg{
+                {"engine", "analog_from_button"},
+                {"up", dir_param("circle_up", SDL_CONTROLLER_AXIS_LEFTY, "-", "-0.5")},
+                {"down", dir_param("circle_down", SDL_CONTROLLER_AXIS_LEFTY, "+", "0.5")},
+                {"left", dir_param("circle_left", SDL_CONTROLLER_AXIS_LEFTX, "-", "-0.5")},
+                {"right", dir_param("circle_right", SDL_CONTROLLER_AXIS_LEFTX, "+", "0.5")},
+                {"modifier_scale", "0.5"},
+            };
+            out_profile.analogs[Settings::NativeAnalog::CirclePad] = circle_pkg.Serialize();
+        }
+
+        out_profile.motion_device = "engine:motion_emu";
+        out_profile.touch_device = "engine:emu_window";
+        return true;
+    }
+#endif
+    return false;
+}
+
+bool HasSDLGamepadConnected() {
+#ifdef HAVE_SDL2
+    SDL_LockJoysticks();
+    SCOPE_EXIT({ SDL_UnlockJoysticks(); });
+
+    const int num_joysticks = SDL_NumJoysticks();
+    for (int idx = 0; idx < num_joysticks; ++idx) {
+        if (SDL_IsGameController(idx)) {
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
+NSString* ConnectedSDLGamepadName() {
+#ifdef HAVE_SDL2
+    SDL_LockJoysticks();
+    SCOPE_EXIT({ SDL_UnlockJoysticks(); });
+
+    const int num_joysticks = SDL_NumJoysticks();
+    for (int idx = 0; idx < num_joysticks; ++idx) {
+        if (!SDL_IsGameController(idx)) {
+            continue;
+        }
+        const char* name = SDL_GameControllerNameForIndex(idx);
+        if (name && name[0] != '\0') {
+            NSString* ns_name = [NSString stringWithUTF8String:name];
+            if (ns_name) {
+                return ns_name;
+            }
+        }
+        return @"SDL Gamepad";
+    }
+#endif
+    return nil;
+}
+
+NSError* MakeScreenshotError(FujiScreenshotErrorCode code, NSString* _Nullable detail) {
+    NSDictionary* info = detail ? @{NSLocalizedDescriptionKey : detail} : nil;
+    return [NSError errorWithDomain:FujiScreenshotErrorDomain code:code userInfo:info];
+}
+
+// Facts about a single CIA/zCIA, gathered before installing and checked again afterwards.
+struct CIAPlan {
+    FileSys::TitleMetadata tmd;
+    std::vector<std::size_t> contents; // Content indices carried by this archive
+    Service::FS::MediaType media_type{};
+    NSString* summary = nil; // "Title [category, version]"
+    NSString* refusal = nil; // Set when the install must not proceed
+};
+
+NSString* FormatTitleVersion(u16 version) {
+    return [NSString stringWithFormat:@"v%u.%u.%u", version >> 10, (version >> 4) & 0x3F,
+                                      version & 0xF];
+}
+
+NSString* DescribeTitleCategory(u64 title_id, bool de) {
+    if ((title_id & Service::AM::TWL_TITLE_ID_FLAG) != 0) {
+        return @"DSiWare";
+    }
+    switch (static_cast<u32>(title_id >> 32)) {
+    case 0x00040000:
+        return de ? @"Anwendung" : @"Application";
+    case 0x00040002:
+        return @"Demo";
+    case 0x0004000E:
+        return @"Update";
+    case 0x0004008C:
+        return @"DLC";
+    default:
+        return de ? @"Systemtitel" : @"System title";
+    }
+}
+
+// True if the installed file has the expected size once any Z3DS compression is undone.
+bool InstalledContentMatches(const std::string& path, u64 expected_size) {
+    if (path.empty() || !FileUtil::Exists(path)) {
+        return false;
+    }
+    std::unique_ptr<FileUtil::IOFileBase> file = std::make_unique<FileUtil::IOFile>(path, "rb");
+    if (!file->IsOpen()) {
+        return false;
+    }
+    if (FileUtil::Z3DSReadIOFile::GetUnderlyingFileMagic(file.get()) != std::nullopt) {
+        file = std::make_unique<FileUtil::Z3DSReadIOFile>(std::move(file));
+    }
+    return file->IsOpen() && file->GetSize() == expected_size;
+}
+
+// True if the installed TMD has the archive's identity and version, and every content carried by
+// the archive is present with its expected ID and size.
+bool IsCIAInstalled(const CIAPlan& plan) {
+    const u64 title_id = plan.tmd.GetTitleID();
+    const std::string tmd_path = Service::AM::GetTitleMetadataPath(plan.media_type, title_id);
+    FileSys::TitleMetadata installed;
+    if (!FileUtil::Exists(tmd_path) ||
+        installed.Load(tmd_path) != Loader::ResultStatus::Success ||
+        installed.GetTitleID() != title_id ||
+        installed.GetTitleVersion() != plan.tmd.GetTitleVersion()) {
+        return false;
+    }
+    return std::all_of(plan.contents.begin(), plan.contents.end(), [&](std::size_t i) {
+        return i < installed.GetContentCount() &&
+               installed.GetContentIDByIndex(i) == plan.tmd.GetContentIDByIndex(i) &&
+               InstalledContentMatches(
+                   Service::AM::GetTitleContentPath(plan.media_type, title_id, i),
+                   plan.tmd.GetContentSizeByIndex(i));
+    });
+}
+
+// Call only for archives which passed CheckCIAToInstall.
+std::optional<CIAPlan> PlanCIAInstall(const std::string& path, bool de) {
+    std::unique_ptr<FileUtil::IOFileBase> file = std::make_unique<FileUtil::IOFile>(path, "rb");
+    if (FileUtil::Z3DSReadIOFile::GetUnderlyingFileMagic(file.get()) != std::nullopt) {
+        file = std::make_unique<FileUtil::Z3DSReadIOFile>(std::move(file));
+    }
+    FileSys::CIAContainer container;
+    if (container.Load(file.get()) != Loader::ResultStatus::Success) {
+        return std::nullopt;
+    }
+
+    CIAPlan plan;
+    plan.tmd = container.GetTitleMetadata();
+    const u64 title_id = plan.tmd.GetTitleID();
+    const u16 version = plan.tmd.GetTitleVersion();
+    plan.media_type = Service::AM::GetTitleMediaType(title_id);
+    for (std::size_t i = 0; i < plan.tmd.GetContentCount(); ++i) {
+        if (container.IsContentPresent(i)) {
+            plan.contents.push_back(i);
+        }
+    }
+
+    if (plan.contents.empty()) return std::nullopt;
+    std::string name;
+    if (const auto& smdh = container.GetSMDH(); smdh && smdh->IsValid()) {
+        using Language = Loader::SMDH::TitleLanguage;
+        if (de) {
+            name = Common::UTF16BufferToUTF8(smdh->GetShortTitle(Language::German));
+        }
+        if (name.empty()) {
+            name = Common::UTF16BufferToUTF8(smdh->GetShortTitle(Language::English));
+        }
+    }
+    NSString* title = name.empty() ? nil : [NSString stringWithUTF8String:name.c_str()];
+    if (title == nil) {
+        title = [NSString stringWithFormat:@"%016llX", static_cast<unsigned long long>(title_id)];
+    }
+    plan.summary = [NSString stringWithFormat:@"%@ [%@, %@]", title,
+                                              DescribeTitleCategory(title_id, de),
+                                              FormatTitleVersion(version)];
+
+    if (const auto& smdh = container.GetSMDH(); smdh && smdh->IsValid()) {
+        using Region = Loader::SMDH::GameRegion;
+        NSMutableArray<NSString*>* regions = [NSMutableArray array];
+        for (const auto region : smdh->GetRegions()) {
+            switch (region) {
+            case Region::Japan: [regions addObject:@"JPN"]; break;
+            case Region::NorthAmerica: [regions addObject:@"USA"]; break;
+            case Region::Europe: [regions addObject:@"EUR"]; break;
+            case Region::Australia: [regions addObject:@"AUS"]; break;
+            case Region::China: [regions addObject:@"CHN"]; break;
+            case Region::Korea: [regions addObject:@"KOR"]; break;
+            case Region::Taiwan: [regions addObject:@"TWN"]; break;
+            default: break;
+            }
+        }
+        if (regions.count)
+            plan.summary = [plan.summary stringByAppendingFormat:@" · %@", [regions componentsJoinedByString:@"/"]];
+    }
+    const std::string tmd_path = Service::AM::GetTitleMetadataPath(plan.media_type, title_id);
+    FileSys::TitleMetadata installed;
+    if (FileUtil::Exists(tmd_path) && installed.Load(tmd_path) == Loader::ResultStatus::Success) {
+        if (version < installed.GetTitleVersion()) {
+            plan.refusal = [NSString
+                stringWithFormat:de ? @"Nicht installiert: neuere Version %@ ist bereits vorhanden"
+                                    : @"Not installed: newer version %@ is already installed",
+                                 FormatTitleVersion(installed.GetTitleVersion())];
+            return plan;
+        }
+        // Same version with missing or damaged contents (or new DLC contents) may proceed.
+        if (IsCIAInstalled(plan)) {
+            plan.refusal = de ? @"Übersprungen: diese Version ist bereits installiert"
+                              : @"Skipped: this version is already installed";
+            return plan;
+        }
+    }
+
+    // Require room for the uncompressed contents, plus a margin for metadata. A failed free
+    // space query does not block the install.
+    std::error_code error;
+    std::filesystem::path target(Service::AM::GetMediaTitlePath(plan.media_type));
+    while (!std::filesystem::exists(target, error) && target.has_relative_path()) {
+        target = target.parent_path();
+    }
+    const auto space = std::filesystem::space(target, error);
+    constexpr u64 SPACE_MARGIN = 16 * 1024 * 1024;
+    const u64 required = plan.tmd.GetCombinedContentSize(container.GetHeader()) + SPACE_MARGIN;
+    if (!error && space.available < required) {
+        NSString* needed =
+            [NSByteCountFormatter stringFromByteCount:static_cast<long long>(required)
+                                           countStyle:NSByteCountFormatterCountStyleFile];
+        NSString* available =
+            [NSByteCountFormatter stringFromByteCount:static_cast<long long>(space.available)
+                                           countStyle:NSByteCountFormatterCountStyleFile];
+        plan.refusal = [NSString
+            stringWithFormat:de ? @"Nicht genug Speicherplatz (%@ benötigt, %@ frei)"
+                                : @"Not enough free space (%@ required, %@ available)",
+                             needed, available];
+    }
+    return plan;
+}
+
+NSString* DescribeLoadFailure(Core::System::ResultStatus status, const std::string& path,
+                              const std::string& details, bool is_german) {
+    const std::string ext =
+        std::filesystem::path(path).extension().string();
+    if (status == Core::System::ResultStatus::ErrorGetLoader &&
+        (ext == ".cia" || ext == ".zcia" || ext == ".bcia" || ext == ".CIA" || ext == ".ZCIA" ||
+         ext == ".BCIA")) {
+        return is_german
+                   ? @"CIA-Archive müssen vor dem Start auf die SDMC installiert werden. "
+                     @"Wähle eine installierte App oder eine .3ds-, .cci-, .cxi- bzw. .3dsx-Datei."
+                   : @"CIA archives must be installed to the SDMC before launching. "
+                     @"Select an installed app, .3ds, .cci, .cxi, or .3dsx file.";
+    }
+
+    switch (status) {
+    case Core::System::ResultStatus::ErrorGetLoader:
+        return is_german ? @"Nicht unterstütztes oder unlesbares ROM-Dateiformat."
+                         : @"Unsupported or unreadable ROM file format.";
+    case Core::System::ResultStatus::ErrorLoader_ErrorEncrypted:
+        return is_german ? @"Verschlüsselte ROMs werden nicht unterstützt. Bitte einen entschlüsselten ROM-Dump verwenden."
+                         : @"Encrypted ROMs are not supported. Use a decrypted ROM dump.";
+    case Core::System::ResultStatus::ErrorLoader_ErrorInvalidFormat:
+        return is_german ? @"Ungültiges oder beschädigtes ROM-Containerformat."
+                         : @"Invalid or corrupted ROM container format.";
+    case Core::System::ResultStatus::ErrorLoader_ErrorGbaTitle:
+        return is_german ? @"GBA-Virtual-Console-Titel werden nicht unterstützt."
+                         : @"GBA Virtual Console titles are not supported.";
+    case Core::System::ResultStatus::ErrorN3DSApplication:
+        return is_german ? @"Dieser Titel erfordert den New-3DS-Modus."
+                         : @"This title requires New 3DS mode.";
+    case Core::System::ResultStatus::ErrorSystemFiles:
+        return is_german ? @"Erforderliche 3DS-Systemdateien fehlen."
+                         : @"Missing required 3DS system files.";
+    case Core::System::ResultStatus::ErrorArticDisconnected:
+        return [NSString stringWithFormat:(is_german ? @"Artic-Serverfehler: %s" : @"Artic server error: %s"),
+                                          details.c_str()];
+    default:
+        if (!details.empty()) {
+            return [NSString
+                stringWithFormat:(is_german ? @"ROM konnte nicht geladen werden (Status %u): %s"
+                                            : @"Failed to load ROM (status %u): %s"),
+                                 static_cast<unsigned>(status), details.c_str()];
+        }
+        return [NSString stringWithFormat:(is_german ? @"ROM konnte nicht geladen werden (Status %u)."
+                                                     : @"Failed to load ROM (status %u)."),
+                                          static_cast<unsigned>(status)];
+    }
+}
+
+struct FujiBridgeState {
+    std::unique_ptr<FujiEmuWindow> emu_window;
+    std::thread emu_thread;
+
+    std::mutex emu_window_mutex;
+    std::mutex state_mutex;
+    std::condition_variable state_cv;
+
+    bool installing_content = false; // Main thread, including nested AppKit modal loops.
+    std::atomic<bool> initialized{false};
+    std::atomic<bool> emulation_busy{false};
+    std::atomic_bool stop_requested{false};
+    std::atomic<bool> stop_initiated_by_host{false};
+    std::atomic<bool> paused{false};
+
+    std::atomic<double> cached_fps{0.0};
+    std::chrono::steady_clock::time_point presentation_start{};
+    std::atomic<double> cached_displayed_fps{0.0};
+    std::atomic<bool> cached_fi_active{false};
+    std::atomic<double> cached_speed{0.0};
+    std::atomic<bool> prefer_gamepad{true};
+    std::atomic<bool> enable_controller_motion{true};
+    std::atomic<bool> enable_dualsense_touchpad{true};
+    std::atomic<bool> enable_controller_haptics{true};
+    std::atomic<bool> ui_language_german{false};
+    std::atomic<double> cached_ms{0};
+    std::atomic<bool> supports_states{false};
+    std::atomic<int> state_command{0};
+    std::atomic<bool> use_frame_limit{true};
+    std::atomic<double> frame_limit_percent{100.0};
+    std::atomic<uint32_t> audio_output_backend{0};
+    bool audio_listeners_installed = false;
+
+    std::unordered_map<std::string, uint16_t> key_bindings;
+    std::unordered_map<std::string, std::string> gamepad_overrides;
+    std::vector<std::unique_ptr<InputCommon::Polling::DevicePoller>> active_pollers;
+    bool active_capture_uses_gc = false;
+
+    dispatch_queue_t scanner_queue = nil;
+    std::shared_ptr<FujiInternal::FujiAppletCoordinator> applet_coordinator =
+        std::make_shared<FujiInternal::FujiAppletCoordinator>();
+
+    std::mutex settings_mutex;
+    FujiSettingsSnapshot* global_snapshot = nil;
+    FujiSystemProfile* cached_system_profile = nil;
+    std::atomic<uint64_t> active_game_title_id{0};
+    FujiPerGameOverrides* active_game_overrides = nil;
+};
+
+constexpr uint64_t kDefaultInitTime = 946681277ULL;
+constexpr int64_t kMaxInitTimeOffsetSeconds = 36500LL * 86400LL + 86399LL;
+
+constexpr std::array<u8, 12> kDaysInMonth = {
+    31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31,
+};
+
+constexpr std::array<const char*, 187> kCountryNames = {
+    "",
+    "Japan",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "Anguilla",
+    "Antigua and Barbuda",
+    "Argentina",
+    "Aruba",
+    "Bahamas",
+    "Barbados",
+    "Belize",
+    "Bolivia",
+    "Brazil",
+    "British Virgin Islands",
+    "Canada",
+    "Cayman Islands",
+    "Chile",
+    "Colombia",
+    "Costa Rica",
+    "Dominica",
+    "Dominican Republic",
+    "Ecuador",
+    "El Salvador",
+    "French Guiana",
+    "Grenada",
+    "Guadeloupe",
+    "Guatemala",
+    "Guyana",
+    "Haiti",
+    "Honduras",
+    "Jamaica",
+    "Martinique",
+    "Mexico",
+    "Montserrat",
+    "Netherlands Antilles",
+    "Nicaragua",
+    "Panama",
+    "Paraguay",
+    "Peru",
+    "Saint Kitts and Nevis",
+    "Saint Lucia",
+    "Saint Vincent and the Grenadines",
+    "Suriname",
+    "Trinidad and Tobago",
+    "Turks and Caicos Islands",
+    "United States",
+    "Uruguay",
+    "US Virgin Islands",
+    "Venezuela",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "Albania",
+    "Australia",
+    "Austria",
+    "Belgium",
+    "Bosnia and Herzegovina",
+    "Botswana",
+    "Bulgaria",
+    "Croatia",
+    "Cyprus",
+    "Czech Republic",
+    "Denmark",
+    "Estonia",
+    "Finland",
+    "France",
+    "Germany",
+    "Greece",
+    "Hungary",
+    "Iceland",
+    "Ireland",
+    "Italy",
+    "Latvia",
+    "Lesotho",
+    "Liechtenstein",
+    "Lithuania",
+    "Luxembourg",
+    "Macedonia",
+    "Malta",
+    "Montenegro",
+    "Mozambique",
+    "Namibia",
+    "Netherlands",
+    "New Zealand",
+    "Norway",
+    "Poland",
+    "Portugal",
+    "Romania",
+    "Russia",
+    "Serbia",
+    "Slovakia",
+    "Slovenia",
+    "South Africa",
+    "Spain",
+    "Swaziland",
+    "Sweden",
+    "Switzerland",
+    "Turkey",
+    "United Kingdom",
+    "Zambia",
+    "Zimbabwe",
+    "Azerbaijan",
+    "Mauritania",
+    "Mali",
+    "Niger",
+    "Chad",
+    "Sudan",
+    "Eritrea",
+    "Djibouti",
+    "Somalia",
+    "Andorra",
+    "Gibraltar",
+    "Guernsey",
+    "Isle of Man",
+    "Jersey",
+    "Monaco",
+    "Taiwan",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "South Korea",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "Hong Kong",
+    "Macau",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "Indonesia",
+    "Singapore",
+    "Thailand",
+    "Philippines",
+    "Malaysia",
+    "",
+    "",
+    "",
+    "China",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "United Arab Emirates",
+    "India",
+    "Egypt",
+    "Oman",
+    "Qatar",
+    "Kuwait",
+    "Saudi Arabia",
+    "Syria",
+    "Bahrain",
+    "Jordan",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "San Marino",
+    "Vatican City",
+    "Bermuda",
+};
+static_assert(kCountryNames.size() == 187, "kCountryNames must have 187 entries");
+
+bool IsValidCountryCode(NSInteger code) {
+    if (code < 0 || code >= static_cast<NSInteger>(kCountryNames.size())) {
+        return false;
+    }
+    return !std::string_view(kCountryNames[static_cast<size_t>(code)]).empty();
+}
+
+std::u16string ClampAndSanitizeUsernameUTF16(NSString* _Nullable username) {
+    if (!username || username.length == 0) {
+        return u"AZAHAR";
+    }
+    const char* utf8 = [username UTF8String];
+    if (!utf8 || utf8[0] == '\0') {
+        return u"AZAHAR";
+    }
+    std::u16string u16 = Common::UTF8ToUTF16(utf8);
+    if (u16.size() > 10) {
+        size_t len = 10;
+        if (len > 0 && u16[len - 1] >= 0xD800 && u16[len - 1] <= 0xDBFF) {
+            --len;
+        }
+        u16.resize(len);
+    }
+    return u16.empty() ? std::u16string(u"AZAHAR") : u16;
+}
+
+NSString* const kDefaultsGraphicsAPI = @"fuji.settings.graphicsAPI";
+NSString* const kDefaultsResolutionFactor = @"fuji.settings.resolutionFactor";
+NSString* const kDefaultsMetalFX = @"fuji.settings.enableMetalFXUpscaling";
+NSString* const kDefaultsMetalFXFrameInterp = @"fuji.settings.enableMetalFXFrameInterpolation";
+NSString* const kDefaultsAnisotropic = @"fuji.settings.anisotropicFiltering";
+NSString* const kDefaultsMetalAsync = @"fuji.settings.metalAsyncShaderCompilation";
+NSString* const kDefaultsVulkanAsync = @"fuji.settings.vulkanAsyncShaderCompilation";
+NSString* const kDefaultsDiskShaderCache = @"fuji.settings.useDiskShaderCache";
+NSString* const kDefaultsVSync = @"fuji.settings.useVSync";
+NSString* const kDefaultsLayoutOption = @"fuji.settings.layoutOption";
+NSString* const kDefaultsSwapScreen = @"fuji.settings.swapScreen";
+NSString* const kDefaultsVolume = @"fuji.settings.volume";
+NSString* const kDefaultsAudioStretching = @"fuji.settings.enableAudioStretching";
+NSString* const kDefaultsAudioBackend = @"fuji.settings.audioOutputBackend";
+NSString* const kDefaultsAudioDevice = @"fuji.settings.audioOutputDevice";
+NSString* const kDefaultsIsNew3DS = @"fuji.settings.isNew3DS";
+NSString* const kDefaultsRegionValue = @"fuji.settings.regionValue";
+NSString* const kDefaultsInitClock = @"fuji.settings.initClock";
+NSString* const kDefaultsInitTime = @"fuji.settings.initTime";
+NSString* const kDefaultsInitTimeOffset = @"fuji.settings.initTimeOffset";
+NSString* const kDefaultsUseFrameLimit = @"fuji.settings.useFrameLimit";
+NSString* const kDefaultsFrameLimitPercent = @"fuji.settings.frameLimitPercent";
+NSString* const kDefaultsPreferGamepad = @"fuji.settings.preferGamepadInput";
+NSString* const kDefaultsEnableControllerMotion = @"fuji.settings.enableControllerMotion";
+NSString* const kDefaultsEnableDualSenseTouchpad = @"fuji.settings.enableDualSenseTouchpad";
+NSString* const kDefaultsEnableControllerHaptics = @"fuji.settings.enableControllerHaptics";
+NSString* const kDefaultsKeyboardPrefix = @"fuji.controls.keyboard.";
+NSString* const kDefaultsGamepadPrefix = @"fuji.controls.gamepad.";
+NSString* const kDefaultsPerGamePrefix = @"fuji.pergame.";
+
+NSString* PerGameDefaultsKey(uint64_t title_id) {
+    return [NSString stringWithFormat:@"%@%016llX", kDefaultsPerGamePrefix, title_id];
+}
+
+uint64_t ComputeModID(uint64_t program_id) {
+    constexpr uint64_t kUpdateMask = 0x0000000E00000000ULL;
+    if ((program_id & 0x000000FF00000000ULL) == kUpdateMask) {
+        return program_id & ~kUpdateMask;
+    }
+    return program_id;
+}
+
+bool IsAllDigits(std::string_view sv) {
+    return !sv.empty() && std::all_of(sv.begin(), sv.end(), [](unsigned char c) {
+        return std::isdigit(c) != 0;
+    });
+}
+
+bool IsMetalCacheFilenameForTitle(std::string_view fname, std::string_view prefix) {
+    if (fname.size() <= prefix.size() || !fname.starts_with(prefix)) {
+        return false;
+    }
+    const std::string_view suffix = fname.substr(prefix.size());
+    if (suffix == ".mtlc" || suffix == ".metallib" || suffix == ".mesh.metallib" ||
+        suffix == "_load.lock" || suffix.ends_with(".tmp.metallib")) {
+        return true;
+    }
+    constexpr std::string_view kExt = ".metallib";
+    if (!suffix.ends_with(kExt)) {
+        return false;
+    }
+    if (suffix.starts_with(".part")) {
+        const std::string_view digits =
+            suffix.substr(5, suffix.size() - 5 - kExt.size());
+        return IsAllDigits(digits);
+    }
+    if (suffix.starts_with(".mesh.part")) {
+        const std::string_view digits =
+            suffix.substr(10, suffix.size() - 10 - kExt.size());
+        return IsAllDigits(digits);
+    }
+    return false;
+}
+
+std::vector<std::filesystem::path> CollectMetalShaderCacheFiles(
+    uint64_t title_id, std::filesystem::path& out_cache_dir) {
+    out_cache_dir =
+        std::filesystem::path(FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) + "metal/pipeline");
+    std::vector<std::filesystem::path> files;
+    if (title_id == 0) {
+        return files;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(out_cache_dir, ec)) {
+        return files;
+    }
+    const std::string prefix = fmt::format("{:016X}", title_id);
+    for (const auto& entry : std::filesystem::directory_iterator(out_cache_dir, ec)) {
+        std::error_code type_ec;
+        if (!entry.is_regular_file(type_ec)) {
+            continue;
+        }
+        const std::string fname = entry.path().filename().string();
+        if (IsMetalCacheFilenameForTitle(fname, prefix)) {
+            files.push_back(entry.path());
+        }
+    }
+    return files;
+}
+
+NSString* ToNSStringOrEmpty(const std::string& str) {
+    if (str.empty()) {
+        return @"";
+    }
+    NSString* ns = [NSString stringWithUTF8String:str.c_str()];
+    return ns ?: @"";
+}
+
+bool DirectoryExistsAtPath(const std::string& path) {
+    if (path.empty()) {
+        return false;
+    }
+    NSString* ns = ToNSStringOrEmpty(path);
+    BOOL is_dir = NO;
+    return [[NSFileManager defaultManager] fileExistsAtPath:ns isDirectory:&is_dir] && is_dir;
+}
+
+uint32_t SanitizeGraphicsAPI(uint32_t value) {
+    return value <= 2u ? value : 0u;
+}
+
+Settings::GraphicsAPI GraphicsAPIFromSnapshot(uint32_t value) {
+    switch (SanitizeGraphicsAPI(value)) {
+    case 1u:
+        return Settings::GraphicsAPI::Vulkan;
+    case 2u:
+        return Settings::GraphicsAPI::Software;
+    case 0u:
+    default:
+        return Settings::GraphicsAPI::Metal;
+    }
+}
+
+uint32_t SnapshotFromGraphicsAPI(Settings::GraphicsAPI api) {
+    switch (api) {
+    case Settings::GraphicsAPI::Vulkan:
+        return 1u;
+    case Settings::GraphicsAPI::Software:
+        return 2u;
+    case Settings::GraphicsAPI::Metal:
+    default:
+        return 0u;
+    }
+}
+
+void LoadControlBindingsFromDefaults(FujiBridgeState& state) {
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    state.key_bindings.clear();
+    state.gamepad_overrides.clear();
+
+    for (const auto& desc : kControlDescriptors) {
+        NSString* cid = [NSString stringWithUTF8String:desc.control_id];
+        NSString* kb_key = [kDefaultsKeyboardPrefix stringByAppendingString:cid];
+        if ([defaults objectForKey:kb_key] != nil) {
+            const NSInteger stored = [defaults integerForKey:kb_key];
+            if (stored >= 0 && stored <= 0xFFFF) {
+                state.key_bindings[desc.control_id] = static_cast<uint16_t>(stored);
+            } else {
+                state.key_bindings[desc.control_id] = desc.default_key_code;
+            }
+        } else {
+            state.key_bindings[desc.control_id] = desc.default_key_code;
+        }
+
+        NSString* gp_key = [kDefaultsGamepadPrefix stringByAppendingString:cid];
+        NSString* gp_val = [defaults stringForKey:gp_key];
+        if (gp_val != nil && gp_val.length > 0) {
+            const char* utf8 = [gp_val UTF8String];
+            if (utf8 && utf8[0] != '\0') {
+                state.gamepad_overrides[desc.control_id] = std::string(utf8);
+            }
+        }
+    }
+}
+
+void PersistKeyBindingToDefaults(const std::string& control_id, uint16_t key_code) {
+    NSString* cid = [NSString stringWithUTF8String:control_id.c_str()];
+    NSString* kb_key = [kDefaultsKeyboardPrefix stringByAppendingString:cid];
+    [[NSUserDefaults standardUserDefaults] setInteger:static_cast<NSInteger>(key_code)
+                                               forKey:kb_key];
+}
+
+void PersistGamepadOverrideToDefaults(const std::string& control_id, const std::string& serialized) {
+    NSString* cid = [NSString stringWithUTF8String:control_id.c_str()];
+    NSString* gp_key = [kDefaultsGamepadPrefix stringByAppendingString:cid];
+    NSString* val = [NSString stringWithUTF8String:serialized.c_str()];
+    if (val) {
+        [[NSUserDefaults standardUserDefaults] setObject:val forKey:gp_key];
+    }
+}
+
+void ClearControlBindingsDefaults() {
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    for (const auto& desc : kControlDescriptors) {
+        NSString* cid = [NSString stringWithUTF8String:desc.control_id];
+        [defaults removeObjectForKey:[kDefaultsKeyboardPrefix stringByAppendingString:cid]];
+        [defaults removeObjectForKey:[kDefaultsGamepadPrefix stringByAppendingString:cid]];
+    }
+}
+
+uint32_t SanitizeResolutionFactor(uint32_t value) {
+    // Zero retains window-based scaling. Keep corrupt preferences from
+    // accidentally selecting the most memory-intensive preset.
+    if (value > 12u) return 6u;
+    return value > 8u ? (value & ~1u) : value;
+}
+
+uint32_t SanitizeAnisotropicFiltering(uint32_t value) {
+    return std::min<uint32_t>(value, 4u);
+}
+
+uint32_t SanitizeLayoutOption(uint32_t value) {
+    switch (static_cast<Settings::LayoutOption>(value)) {
+    case Settings::LayoutOption::Default:
+    case Settings::LayoutOption::SingleScreen:
+    case Settings::LayoutOption::LargeScreen:
+    case Settings::LayoutOption::SideScreen:
+    case Settings::LayoutOption::HybridScreen:
+        return value;
+    default:
+        return static_cast<uint32_t>(Settings::LayoutOption::Default);
+    }
+}
+
+int32_t SanitizeRegionValue(int32_t value) {
+    return std::clamp<int32_t>(value, Settings::REGION_VALUE_AUTO_SELECT, 6);
+}
+
+float SanitizeVolume(float value) {
+    return std::clamp(value, 0.0f, 1.0f);
+}
+
+double SanitizeFrameLimitPercent(double value) {
+    return std::clamp(value, 10.0, 2000.0);
+}
+
+NSInteger SanitizeInitClock(NSInteger value) {
+    return value == 1 ? 1 : 0;
+}
+
+int64_t SanitizeInitTimeOffset(int64_t value) {
+    return std::clamp<int64_t>(value, -kMaxInitTimeOffsetSeconds, kMaxInitTimeOffsetSeconds);
+}
+
+bool ReadBoolDefault(NSUserDefaults* defaults, NSString* key, bool fallback) {
+    if ([defaults objectForKey:key] == nil) {
+        return fallback;
+    }
+    return [defaults boolForKey:key] ? true : false;
+}
+
+NSInteger ReadIntDefault(NSUserDefaults* defaults, NSString* key, NSInteger fallback) {
+    if ([defaults objectForKey:key] == nil) {
+        return fallback;
+    }
+    return [defaults integerForKey:key];
+}
+
+uint64_t ReadUInt64Default(NSUserDefaults* defaults, NSString* key, uint64_t fallback) {
+    id obj = [defaults objectForKey:key];
+    if (![obj isKindOfClass:[NSNumber class]]) {
+        return fallback;
+    }
+    return [static_cast<NSNumber*>(obj) unsignedLongLongValue];
+}
+
+int64_t ReadInt64Default(NSUserDefaults* defaults, NSString* key, int64_t fallback) {
+    id obj = [defaults objectForKey:key];
+    if (![obj isKindOfClass:[NSNumber class]]) {
+        return fallback;
+    }
+    return [static_cast<NSNumber*>(obj) longLongValue];
+}
+
+double ReadDoubleDefault(NSUserDefaults* defaults, NSString* key, double fallback) {
+    if ([defaults objectForKey:key] == nil) {
+        return fallback;
+    }
+    return [defaults doubleForKey:key];
+}
+
+FujiSettingsSnapshot* MakeDefaultSnapshot() {
+    FujiSettingsSnapshot* snapshot = [[FujiSettingsSnapshot alloc] init];
+    snapshot.graphicsAPI = 0;
+    snapshot.resolutionFactor = 0;
+    snapshot.enableMetalFXUpscaling = NO;
+    snapshot.enableMetalFXFrameInterpolation = NO;
+    snapshot.anisotropicFiltering =
+        static_cast<uint32_t>(Settings::AnisotropicFiltering::X16);
+    snapshot.metalAsyncShaderCompilation = YES;
+    snapshot.vulkanAsyncShaderCompilation = NO;
+    snapshot.useDiskShaderCache = YES;
+    snapshot.useVSync = YES;
+    snapshot.layoutOption = static_cast<uint32_t>(Settings::LayoutOption::Default);
+    snapshot.swapScreen = NO;
+    snapshot.volume = 1.0f;
+    snapshot.enableAudioStretching = NO;
+    snapshot.audioOutputBackend = 0;
+    snapshot.audioOutputDevice = @"Auto";
+    snapshot.isNew3DS = YES;
+    snapshot.regionValue = Settings::REGION_VALUE_AUTO_SELECT;
+    snapshot.initClock = 0;
+    snapshot.initTime = kDefaultInitTime;
+    snapshot.initTimeOffset = 0;
+    snapshot.useFrameLimit = YES;
+    snapshot.frameLimitPercent = 100.0;
+    snapshot.preferGamepadInput = YES;
+    snapshot.enableControllerMotion = YES;
+    snapshot.enableDualSenseTouchpad = YES;
+    snapshot.enableControllerHaptics = YES;
+    return snapshot;
+}
+
+// Advanced preferences live outside the global snapshot. Read the current
+// immutable title profile together with the live global fallback values.
+FujiPerGameOverrides* CurrentProfile(FujiBridgeState& state) {
+    std::lock_guard lock{state.settings_mutex};
+    return state.active_game_overrides;
+}
+
+void ApplyScreenGeometry(FujiPerGameOverrides* profile) {
+    NSUserDefaults* prefs = NSUserDefaults.standardUserDefaults;
+    auto& gfx = Settings::values;
+    gfx.use_integer_scaling.SetValue(profile.integerScaling ? profile.integerScaling.boolValue
+                                                           : [prefs boolForKey:@"sora.integerScaling"]);
+    gfx.upright_screen.SetValue(profile.rotateScreens ? profile.rotateScreens.boolValue
+                                                     : [prefs boolForKey:@"sora.rotate"]);
+    const NSInteger gap = profile.screenGap ? profile.screenGap.integerValue : [prefs integerForKey:@"sora.gap"];
+    const NSInteger ratio = profile.screenRatio ? profile.screenRatio.integerValue : [prefs integerForKey:@"sora.ratio"];
+    gfx.screen_gap.SetValue(std::clamp<NSInteger>(gap, 0, 100));
+    gfx.large_screen_proportion.SetValue(ratio >= 1 && ratio <= 16 ? ratio : 4);
+    gfx.small_screen_position.SetValue(profile.smallScreenPosition
+        ? static_cast<Settings::SmallScreenPosition>(profile.smallScreenPosition.unsignedIntValue)
+        : Settings::SmallScreenPosition::BottomRight);
+}
+
+static void ReadSoraGraphics(uint64_t title, bool boot, float split = 0) {
+    auto prefs = NSUserDefaults.standardUserDefaults;
+    NSString* key = [NSString stringWithFormat:@"sora.post.%llu", (unsigned long long)title];
+    NSDictionary* dict = [prefs dictionaryForKey:key] ?: [prefs dictionaryForKey:@"sora.post.0"];
+    auto number = [dict](NSString* name, float fallback, float low, float high) {
+        NSNumber* v = dict[name];
+        if (![v isKindOfClass:NSNumber.class] || !std::isfinite(v.floatValue)) return fallback;
+        return std::clamp(v.floatValue, low, high);
+    };
+    auto screen = [&](NSString* prefix) {
+        auto get = [&](NSString* name, float value=0, float low=0, float high=1) {
+            return number([prefix stringByAppendingString:name],value,low,high);
+        };
+        return SoraGraphics::Screen{
+            get(@"brightness",0,-.3f,.3f),get(@"contrast",1,.5f,1.5f),get(@"gamma",1,.5f,2),
+            get(@"saturation",1,0,2),get(@"warmth",0,-1,1),get(@"vibrance",0,-1,1),
+            get(@"sharpness",.35f),get(@"cas")>.5f,get(@"fxaa")>.5f,get(@"first")>.5f,get(@"luma")>.5f};
+    };
+    SoraGraphics::Publish({screen(@"t."),screen(@"b."),std::clamp(split,0.f,1.f),
+                           number(@"bypass",0,0,1)>.5f});
+    if (boot) {
+        SoraGraphics::texture_sharpness.store(std::lround(100 * number(@"textureSharpness",0,0,1)));
+        SoraGraphics::texture_scale.store(static_cast<unsigned>(number(@"textureScale",0,0,8)));
+        SoraGraphics::fonts.store(number(@"fontEnabled",0,0,1) > .5f);
+        SoraGraphics::adaptive.store(number(@"adaptiveFast",0,0,1) > .5f);
+        const auto disk = static_cast<unsigned>(number(@"cacheMiB",0,0,2048));
+        SoraGraphics::persist_textures.store(disk && title);
+        if (title) {
+            SoraInspector::Rules rules;
+            NSString* ruleKey = [NSString stringWithFormat:@"sora.rules.%llu", (unsigned long long)title];
+            NSDictionary* saved = [prefs dictionaryForKey:ruleKey];
+            for (NSString* ident in saved) {
+                NSNumber* rule = saved[ident];
+                if (![rule isKindOfClass:NSNumber.class]) continue;
+                unsigned value = rule.unsignedIntValue;
+                if (value <= 2 || value == 7 || value == 8 || value == 9 || value == 11)
+                    rules[strtoull(ident.UTF8String, nullptr, 10)] = value;
+            }
+            SoraInspector::Begin(title, [prefs boolForKey:@"sora.recordTextures"], std::move(rules));
+        }
+        SoraCache::Configure(FileUtil::GetUserPath(FileUtil::UserPath::UserDir) + "enhanced",
+                             title, disk, static_cast<unsigned>(number(@"memoryMiB",256,128,1024)));
+    }
+}
+
+void ApplySnapshotValuesToCore(FujiSettingsSnapshot* snapshot, FujiBridgeState& state,
+                               bool allow_boot_change, bool use_custom_textures) {
+    const uint32_t resolution = SanitizeResolutionFactor(snapshot.resolutionFactor);
+    const uint32_t af = SanitizeAnisotropicFiltering(snapshot.anisotropicFiltering);
+    const uint32_t layout = SanitizeLayoutOption(snapshot.layoutOption);
+    const float volume = SanitizeVolume(snapshot.volume);
+    const int32_t region = SanitizeRegionValue(snapshot.regionValue);
+    const bool use_limit = snapshot.useFrameLimit ? true : false;
+    const double limit_pct = SanitizeFrameLimitPercent(snapshot.frameLimitPercent);
+
+    if (allow_boot_change) {
+        const Settings::GraphicsAPI api = GraphicsAPIFromSnapshot(snapshot.graphicsAPI);
+        Settings::values.graphics_api.SetValue(api);
+        NSUserDefaults* prefs = NSUserDefaults.standardUserDefaults;
+        FujiPerGameOverrides* profile = CurrentProfile(state);
+        ApplyScreenGeometry(profile);
+        ReadSoraGraphics(state.active_game_title_id.load(),true);
+        const NSInteger mic = [prefs integerForKey:@"sora.micMode"];
+        const auto input = mic == 1 ? AudioCore::InputType::Null :
+                           mic == 2 ? AudioCore::InputType::Static : AudioCore::InputType::Auto;
+        Settings::values.input_type.SetValue(input);
+        NSString* device = [prefs stringForKey:@"sora.micDevice"];
+        Settings::values.input_device.SetValue(device.length ? std::string(device.UTF8String) : "Auto");
+        const auto frames = [prefs integerForKey:@"sora.audioFrames"];
+        AudioCore::CubebSink::requested_min_frames.store(
+            frames == 256 || frames == 1024 || frames == 2048 ? frames : 512);
+        const auto clock = profile.cpuClock ? profile.cpuClock.integerValue :
+                                                [prefs integerForKey:@"sora.cpu"];
+        Settings::values.cpu_clock_percentage.SetValue(clock >= 5 && clock <= 400 ? clock : 100);
+        Settings::values.use_cpu_jit.SetValue(profile.cpuJIT ? profile.cpuJIT.boolValue :
+                                                                ![prefs boolForKey:@"sora.interpreter"]);
+        auto& gfx = Settings::values;
+        auto enabled = [prefs](NSNumber* value, NSString* key, bool inverted = false) {
+            return value ? value.boolValue != NO : ([prefs boolForKey:key] != NO) != inverted;
+        };
+        gfx.use_hw_shader.SetValue(api != Settings::GraphicsAPI::Software &&
+            enabled(profile.hardwareShaders, @"SoraDisableHWShader", true));
+        gfx.use_shader_jit.SetValue(enabled(profile.shaderJIT, @"SoraDisableShaderJIT", true));
+        gfx.shaders_accurate_mul.SetValue(enabled(profile.accurateMultiply, @"SoraDisableAccurateMul", true));
+        gfx.filter_mode.SetValue(enabled(profile.smoothScaling, @"SoraNearestDisplay", true));
+        gfx.preload_textures.SetValue(enabled(profile.preloadTextures, @"SoraPreloadTextures"));
+        gfx.async_custom_loading.SetValue(enabled(profile.asyncTextures, @"SoraSyncTextures", true));
+        gfx.dump_textures.SetValue(enabled(profile.dumpTextures, @"SoraDumpTextures"));
+        // Mode 6 is SORA's single right-eye view. Do not pass it as Cardboard VR.
+        const auto mode = api == Settings::GraphicsAPI::Software ? 0 :
+            std::clamp<NSInteger>(profile.stereoMode ? profile.stereoMode.integerValue :
+                                  [prefs integerForKey:@"sora.stereo"], 0, 6);
+        const auto depth = profile.stereoDepth ? profile.stereoDepth.integerValue :
+            ([prefs objectForKey:@"sora.depth"] ? [prefs integerForKey:@"sora.depth"] : 50);
+        gfx.render_3d.SetValue(static_cast<Settings::StereoRenderOption>(mode == 6 ? 0 : mode));
+        gfx.mono_render_option.SetValue(mode == 6 ? Settings::MonoRenderOption::RightEye :
+                                                   Settings::MonoRenderOption::LeftEye);
+        gfx.factor_3d.SetValue(mode ? std::clamp<NSInteger>(depth, 0, 100) : 0);
+        gfx.swap_eyes_3d.SetValue(mode > 0 && mode < 6 && enabled(profile.swapEyes, @"sora.swapEyes"));
+        gfx.disable_right_eye_render.SetValue(mode == 0 && enabled(profile.skipRightEye, @"SoraSkipRightEye"));
+        const NSInteger filter = profile.textureFilter ? profile.textureFilter.integerValue
+                                                        : [prefs integerForKey:@"SoraTextureFilter"];
+        const NSInteger sampling = profile.textureSampling ? profile.textureSampling.integerValue
+                                                            : [prefs integerForKey:@"SoraTextureSampling"];
+        // ScaleFX uses the core's cached pixel-art texture path with a dedicated Metal kernel.
+        const bool metal = api == Settings::GraphicsAPI::Metal;
+        const unsigned texture_mode = metal && filter >= 0 && filter <= 12 ? filter : 0;
+        SoraGraphics::texture_mode.store(texture_mode);
+        if (!metal) {
+            SoraGraphics::texture_scale.store(0);
+            SoraGraphics::fonts.store(false);
+        } else if (texture_mode == 6) SoraGraphics::texture_scale.store(3);
+        else if (texture_mode == 5 || texture_mode == 12) SoraGraphics::texture_scale.store(2);
+        else if (texture_mode == 4 && SoraGraphics::texture_scale.load() > 6) SoraGraphics::texture_scale.store(6);
+        gfx.texture_filter.SetValue((texture_mode >= 6 || (!texture_mode && SoraGraphics::fonts.load())) ? Settings::TextureFilter::Bicubic :
+            static_cast<Settings::TextureFilter>(filter >= 0 && filter <= 5 ? filter : 0));
+        gfx.texture_sampling.SetValue(static_cast<Settings::TextureSampling>(std::clamp<NSInteger>(sampling, 0, 2)));
+
+        const NSInteger init_clock = SanitizeInitClock(snapshot.initClock);
+        Settings::values.init_clock.SetValue(init_clock == 1 ? Settings::InitClock::FixedTime
+                                                             : Settings::InitClock::SystemTime);
+        Settings::values.init_time.SetValue(snapshot.initTime);
+        Settings::values.init_time_offset.SetValue(SanitizeInitTimeOffset(snapshot.initTimeOffset));
+    }
+    const uint32_t audio_backend = snapshot.audioOutputBackend == 1 ? 1u : 0u;
+    AudioCore::SinkType sink_type = AudioCore::SinkType::Auto;
+#ifdef HAVE_CUBEB
+    if (audio_backend == 1) {
+        sink_type = AudioCore::SinkType::Cubeb;
+    }
+#endif
+    std::string audio_device = "Auto";
+    if (snapshot.audioOutputDevice.length > 0) {
+        audio_device = std::string([snapshot.audioOutputDevice UTF8String]);
+    }
+    Settings::values.output_type.SetValue(sink_type);
+    Settings::values.output_device.SetValue(audio_device);
+    state.audio_output_backend.store(audio_backend, std::memory_order_release);
+    Settings::values.async_presentation.SetValue(true);
+
+    Settings::values.resolution_factor.SetValue(resolution);
+    Settings::values.enable_metalfx_upscaling.SetValue(snapshot.enableMetalFXUpscaling ? true : false);
+    Settings::values.enable_metalfx_frame_interpolation.SetValue(
+        snapshot.enableMetalFXFrameInterpolation ? true : false);
+    Settings::values.metal_anisotropic_filtering.SetValue(
+        static_cast<Settings::AnisotropicFiltering>(af));
+    Settings::values.metal_async_shader_compilation.SetValue(
+        snapshot.metalAsyncShaderCompilation ? true : false);
+    Settings::values.async_shader_compilation.SetValue(
+        snapshot.vulkanAsyncShaderCompilation ? true : false);
+    Settings::values.use_disk_shader_cache.SetValue(snapshot.useDiskShaderCache ? true : false);
+    Settings::values.use_vsync.SetValue(snapshot.useVSync ? true : false);
+    Settings::values.layout_option.SetValue(static_cast<Settings::LayoutOption>(layout));
+    Settings::values.swap_screen.SetValue(snapshot.swapScreen ? true : false);
+    Settings::values.custom_textures.SetValue(use_custom_textures);
+
+    Settings::values.volume.SetValue(volume);
+    Settings::values.enable_audio_stretching.SetValue(
+        snapshot.enableAudioStretching ? true : false);
+
+    Settings::values.is_new_3ds.SetValue(snapshot.isNew3DS ? true : false);
+    Settings::values.region_value.SetValue(region);
+    Settings::values.frame_limit.SetValue(use_limit ? limit_pct : 0.0);
+
+    state.use_frame_limit.store(use_limit, std::memory_order_release);
+    state.frame_limit_percent.store(limit_pct, std::memory_order_release);
+    state.prefer_gamepad.store(snapshot.preferGamepadInput ? true : false, std::memory_order_release);
+    state.enable_controller_motion.store(snapshot.enableControllerMotion ? true : false,
+                                         std::memory_order_release);
+    state.enable_dualsense_touchpad.store(snapshot.enableDualSenseTouchpad ? true : false,
+                                          std::memory_order_release);
+    state.enable_controller_haptics.store(snapshot.enableControllerHaptics ? true : false,
+                                          std::memory_order_release);
+    FujiGameController::SetHapticsEnabled(snapshot.enableControllerHaptics ? true : false);
+}
+
+void SyncControllerMotionState(const FujiBridgeState& state) {
+    const bool active = state.prefer_gamepad.load(std::memory_order_acquire) &&
+                        state.enable_controller_motion.load(std::memory_order_acquire) &&
+                        state.emulation_busy.load(std::memory_order_acquire) &&
+                        !state.paused.load(std::memory_order_acquire);
+    FujiGameController::SetMotionSensorsActive(active);
+}
+
+FujiSettingsSnapshot* ResolveEffectiveSnapshot(FujiSettingsSnapshot* global_snapshot,
+                                               FujiPerGameOverrides* _Nullable overrides,
+                                               bool& out_use_custom_textures) {
+    FujiSettingsSnapshot* resolved = [global_snapshot copy];
+    if (!overrides) {
+        out_use_custom_textures = false;
+        return resolved;
+    }
+    if (overrides.volumeScale) {
+        resolved.volume = SanitizeVolume(resolved.volume * overrides.volumeScale.floatValue / 100.f);
+    }
+    if (overrides.stretchAudio) resolved.enableAudioStretching = overrides.stretchAudio.boolValue;
+    if (overrides.graphicsAPI != nil) {
+        resolved.graphicsAPI = SanitizeGraphicsAPI(overrides.graphicsAPI.unsignedIntValue);
+    }
+    if (overrides.resolutionFactor != nil) {
+        resolved.resolutionFactor =
+            SanitizeResolutionFactor(overrides.resolutionFactor.unsignedIntValue);
+    }
+    if (overrides.enableMetalFXUpscaling != nil) {
+        resolved.enableMetalFXUpscaling = overrides.enableMetalFXUpscaling.boolValue;
+    }
+    if (overrides.enableMetalFXFrameInterpolation != nil) {
+        resolved.enableMetalFXFrameInterpolation =
+            overrides.enableMetalFXFrameInterpolation.boolValue;
+    }
+    if (overrides.anisotropicFiltering != nil) {
+        resolved.anisotropicFiltering =
+            SanitizeAnisotropicFiltering(overrides.anisotropicFiltering.unsignedIntValue);
+    }
+    if (overrides.metalAsyncShaderCompilation != nil) {
+        resolved.metalAsyncShaderCompilation = overrides.metalAsyncShaderCompilation.boolValue;
+    }
+    if (overrides.vulkanAsyncShaderCompilation != nil) {
+        resolved.vulkanAsyncShaderCompilation = overrides.vulkanAsyncShaderCompilation.boolValue;
+    }
+    if (overrides.useDiskShaderCache != nil) {
+        resolved.useDiskShaderCache = overrides.useDiskShaderCache.boolValue;
+    }
+    if (overrides.useVSync != nil) {
+        resolved.useVSync = overrides.useVSync.boolValue;
+    }
+    if (overrides.layoutOption != nil) {
+        resolved.layoutOption = SanitizeLayoutOption(overrides.layoutOption.unsignedIntValue);
+    }
+    if (overrides.swapScreen != nil) {
+        resolved.swapScreen = overrides.swapScreen.boolValue;
+    }
+    if (overrides.isNew3DS != nil) {
+        resolved.isNew3DS = overrides.isNew3DS.boolValue;
+    }
+    if (overrides.regionValue != nil) {
+        resolved.regionValue = SanitizeRegionValue(overrides.regionValue.intValue);
+    }
+    if (overrides.useFrameLimit != nil) {
+        resolved.useFrameLimit = overrides.useFrameLimit.boolValue;
+    }
+    if (overrides.frameLimitPercent != nil) {
+        resolved.frameLimitPercent =
+            SanitizeFrameLimitPercent(overrides.frameLimitPercent.doubleValue);
+    }
+    out_use_custom_textures =
+        overrides.useCustomTextures != nil && overrides.useCustomTextures.boolValue;
+    return resolved;
+}
+
+FujiPerGameOverrides* SanitizeOverrides(FujiPerGameOverrides* _Nullable raw) {
+    FujiPerGameOverrides* out = [[FujiPerGameOverrides alloc] init];
+    if (!raw) {
+        return out;
+    }
+    if (raw.graphicsAPI != nil) {
+        out.graphicsAPI = @(SanitizeGraphicsAPI(raw.graphicsAPI.unsignedIntValue));
+    }
+    if (raw.resolutionFactor != nil) {
+        out.resolutionFactor = @(SanitizeResolutionFactor(raw.resolutionFactor.unsignedIntValue));
+    }
+    if (raw.enableMetalFXUpscaling != nil) {
+        out.enableMetalFXUpscaling = @(raw.enableMetalFXUpscaling.boolValue);
+    }
+    if (raw.enableMetalFXFrameInterpolation != nil) {
+        out.enableMetalFXFrameInterpolation = @(raw.enableMetalFXFrameInterpolation.boolValue);
+    }
+    if (raw.anisotropicFiltering != nil) {
+        out.anisotropicFiltering =
+            @(SanitizeAnisotropicFiltering(raw.anisotropicFiltering.unsignedIntValue));
+    }
+    if (raw.metalAsyncShaderCompilation != nil) {
+        out.metalAsyncShaderCompilation = @(raw.metalAsyncShaderCompilation.boolValue);
+    }
+    if (raw.vulkanAsyncShaderCompilation != nil) {
+        out.vulkanAsyncShaderCompilation = @(raw.vulkanAsyncShaderCompilation.boolValue);
+    }
+    if (raw.useDiskShaderCache != nil) {
+        out.useDiskShaderCache = @(raw.useDiskShaderCache.boolValue);
+    }
+    if (raw.useVSync != nil) {
+        out.useVSync = @(raw.useVSync.boolValue);
+    }
+    if (raw.layoutOption != nil) {
+        out.layoutOption = @(SanitizeLayoutOption(raw.layoutOption.unsignedIntValue));
+    }
+    if (raw.swapScreen != nil) {
+        out.swapScreen = @(raw.swapScreen.boolValue);
+    }
+    if (raw.isNew3DS != nil) {
+        out.isNew3DS = @(raw.isNew3DS.boolValue);
+    }
+    if (raw.regionValue != nil) {
+        out.regionValue = @(SanitizeRegionValue(raw.regionValue.intValue));
+    }
+    if (raw.useFrameLimit != nil) {
+        out.useFrameLimit = @(raw.useFrameLimit.boolValue);
+    }
+    if (raw.frameLimitPercent != nil) {
+        out.frameLimitPercent = @(SanitizeFrameLimitPercent(raw.frameLimitPercent.doubleValue));
+    }
+    if (raw.integerScaling) out.integerScaling = @(raw.integerScaling.boolValue);
+    if (raw.rotateScreens) out.rotateScreens = @(raw.rotateScreens.boolValue);
+    if (raw.screenGap) out.screenGap = @(std::clamp<NSInteger>(raw.screenGap.integerValue, 0, 100));
+    if (raw.screenRatio) out.screenRatio = @(std::clamp<NSInteger>(raw.screenRatio.integerValue, 1, 16));
+    if (raw.smallScreenPosition) out.smallScreenPosition = @(std::clamp<NSInteger>(raw.smallScreenPosition.integerValue, 0, 7));
+    if (raw.hardwareShaders) out.hardwareShaders = @(raw.hardwareShaders.boolValue);
+    if (raw.shaderJIT) out.shaderJIT = @(raw.shaderJIT.boolValue);
+    if (raw.accurateMultiply) out.accurateMultiply = @(raw.accurateMultiply.boolValue);
+    if (raw.smoothScaling) out.smoothScaling = @(raw.smoothScaling.boolValue);
+    if (raw.preloadTextures) out.preloadTextures = @(raw.preloadTextures.boolValue);
+    if (raw.asyncTextures) out.asyncTextures = @(raw.asyncTextures.boolValue);
+    if (raw.dumpTextures) out.dumpTextures = @(raw.dumpTextures.boolValue);
+    if (raw.skipRightEye) out.skipRightEye = @(raw.skipRightEye.boolValue);
+    if (raw.stereoMode) out.stereoMode = @(std::clamp<NSInteger>(raw.stereoMode.integerValue, 0, 6));
+    if (raw.stereoDepth) out.stereoDepth = @(std::clamp<NSInteger>(raw.stereoDepth.integerValue, 0, 100));
+    if (raw.swapEyes) out.swapEyes = @(std::clamp<NSInteger>(raw.swapEyes.integerValue, 0, 1));
+    if (raw.cpuClock) out.cpuClock = @(std::clamp<NSInteger>(raw.cpuClock.integerValue, 5, 400));
+    if (raw.cpuJIT) out.cpuJIT = @(std::clamp<NSInteger>(raw.cpuJIT.integerValue, 0, 1));
+    if (raw.volumeScale) out.volumeScale = @(std::clamp<NSInteger>(raw.volumeScale.integerValue, 0, 100));
+    if (raw.stretchAudio) out.stretchAudio = @(std::clamp<NSInteger>(raw.stretchAudio.integerValue, 0, 1));
+    if (raw.textureFilter) out.textureFilter = @(std::clamp<NSInteger>(raw.textureFilter.integerValue, 0, 12));
+    if (raw.textureSampling) out.textureSampling = @(std::clamp<NSInteger>(raw.textureSampling.integerValue, 0, 2));
+    if (raw.useCustomTextures != nil) {
+        out.useCustomTextures = @(raw.useCustomTextures.boolValue);
+    }
+    return out;
+}
+
+FujiPerGameOverrides* LoadPerGameOverridesFromDefaults(uint64_t title_id) {
+    FujiPerGameOverrides* out = [[FujiPerGameOverrides alloc] init];
+    if (title_id == 0) {
+        return out;
+    }
+    NSDictionary* dict =
+        [[NSUserDefaults standardUserDefaults] dictionaryForKey:PerGameDefaultsKey(title_id)];
+    if (![dict isKindOfClass:[NSDictionary class]]) {
+        return out;
+    }
+    auto num_for = [dict](NSString* key) -> NSNumber* _Nullable {
+        id val = dict[key];
+        return [val isKindOfClass:[NSNumber class]] ? (NSNumber*)val : nil;
+    };
+    out.graphicsAPI = num_for(@"graphicsAPI");
+    out.resolutionFactor = num_for(@"resolutionFactor");
+    out.enableMetalFXUpscaling = num_for(@"enableMetalFXUpscaling");
+    out.enableMetalFXFrameInterpolation = num_for(@"enableMetalFXFrameInterpolation");
+    out.anisotropicFiltering = num_for(@"anisotropicFiltering");
+    out.metalAsyncShaderCompilation = num_for(@"metalAsyncShaderCompilation");
+    out.vulkanAsyncShaderCompilation = num_for(@"vulkanAsyncShaderCompilation");
+    out.useDiskShaderCache = num_for(@"useDiskShaderCache");
+    out.useVSync = num_for(@"useVSync");
+    out.layoutOption = num_for(@"layoutOption");
+    out.swapScreen = num_for(@"swapScreen");
+    out.isNew3DS = num_for(@"isNew3DS");
+    out.regionValue = num_for(@"regionValue");
+    out.useFrameLimit = num_for(@"useFrameLimit");
+    out.frameLimitPercent = num_for(@"frameLimitPercent");
+    out.integerScaling = num_for(@"integerScaling");
+    out.rotateScreens = num_for(@"rotateScreens");
+    out.screenGap = num_for(@"screenGap");
+    out.screenRatio = num_for(@"screenRatio");
+    out.smallScreenPosition = num_for(@"smallScreenPosition");
+    out.hardwareShaders = num_for(@"hardwareShaders");
+    out.shaderJIT = num_for(@"shaderJIT");
+    out.accurateMultiply = num_for(@"accurateMultiply");
+    out.smoothScaling = num_for(@"smoothScaling");
+    out.preloadTextures = num_for(@"preloadTextures");
+    out.asyncTextures = num_for(@"asyncTextures");
+    out.dumpTextures = num_for(@"dumpTextures");
+    out.skipRightEye = num_for(@"skipRightEye");
+    out.stereoMode = num_for(@"stereoMode");
+    out.stereoDepth = num_for(@"stereoDepth");
+    out.swapEyes = num_for(@"swapEyes");
+    out.cpuClock = num_for(@"cpuClock");
+    out.cpuJIT = num_for(@"cpuJIT");
+    out.volumeScale = num_for(@"volumeScale");
+    out.stretchAudio = num_for(@"stretchAudio");
+    out.textureFilter = num_for(@"textureFilter");
+    out.textureSampling = num_for(@"textureSampling");
+    out.useCustomTextures = num_for(@"useCustomTextures");
+    return SanitizeOverrides(out);
+}
+
+void SavePerGameOverridesToDefaults(FujiPerGameOverrides* _Nullable overrides, uint64_t title_id) {
+    if (title_id == 0) {
+        return;
+    }
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    NSString* key = PerGameDefaultsKey(title_id);
+    FujiPerGameOverrides* clean = SanitizeOverrides(overrides);
+    if (!clean.hasAnyOverride) {
+        [defaults removeObjectForKey:key];
+        return;
+    }
+    NSMutableDictionary<NSString*, NSNumber*>* dict = [[NSMutableDictionary alloc] init];
+    if (clean.graphicsAPI) dict[@"graphicsAPI"] = clean.graphicsAPI;
+    if (clean.resolutionFactor) dict[@"resolutionFactor"] = clean.resolutionFactor;
+    if (clean.enableMetalFXUpscaling) dict[@"enableMetalFXUpscaling"] = clean.enableMetalFXUpscaling;
+    if (clean.enableMetalFXFrameInterpolation) {
+        dict[@"enableMetalFXFrameInterpolation"] = clean.enableMetalFXFrameInterpolation;
+    }
+    if (clean.anisotropicFiltering) dict[@"anisotropicFiltering"] = clean.anisotropicFiltering;
+    if (clean.metalAsyncShaderCompilation) {
+        dict[@"metalAsyncShaderCompilation"] = clean.metalAsyncShaderCompilation;
+    }
+    if (clean.vulkanAsyncShaderCompilation) {
+        dict[@"vulkanAsyncShaderCompilation"] = clean.vulkanAsyncShaderCompilation;
+    }
+    if (clean.useDiskShaderCache) dict[@"useDiskShaderCache"] = clean.useDiskShaderCache;
+    if (clean.useVSync) dict[@"useVSync"] = clean.useVSync;
+    if (clean.layoutOption) dict[@"layoutOption"] = clean.layoutOption;
+    if (clean.swapScreen) dict[@"swapScreen"] = clean.swapScreen;
+    if (clean.isNew3DS) dict[@"isNew3DS"] = clean.isNew3DS;
+    if (clean.regionValue) dict[@"regionValue"] = clean.regionValue;
+    if (clean.useFrameLimit) dict[@"useFrameLimit"] = clean.useFrameLimit;
+    if (clean.frameLimitPercent) dict[@"frameLimitPercent"] = clean.frameLimitPercent;
+    if (clean.integerScaling) dict[@"integerScaling"] = clean.integerScaling;
+    if (clean.rotateScreens) dict[@"rotateScreens"] = clean.rotateScreens;
+    if (clean.screenGap) dict[@"screenGap"] = clean.screenGap;
+    if (clean.screenRatio) dict[@"screenRatio"] = clean.screenRatio;
+    if (clean.smallScreenPosition) dict[@"smallScreenPosition"] = clean.smallScreenPosition;
+    if (clean.hardwareShaders) dict[@"hardwareShaders"] = clean.hardwareShaders;
+    if (clean.shaderJIT) dict[@"shaderJIT"] = clean.shaderJIT;
+    if (clean.accurateMultiply) dict[@"accurateMultiply"] = clean.accurateMultiply;
+    if (clean.smoothScaling) dict[@"smoothScaling"] = clean.smoothScaling;
+    if (clean.preloadTextures) dict[@"preloadTextures"] = clean.preloadTextures;
+    if (clean.asyncTextures) dict[@"asyncTextures"] = clean.asyncTextures;
+    if (clean.dumpTextures) dict[@"dumpTextures"] = clean.dumpTextures;
+    if (clean.skipRightEye) dict[@"skipRightEye"] = clean.skipRightEye;
+    if (clean.stereoMode) dict[@"stereoMode"] = clean.stereoMode;
+    if (clean.stereoDepth) dict[@"stereoDepth"] = clean.stereoDepth;
+    if (clean.swapEyes) dict[@"swapEyes"] = clean.swapEyes;
+    if (clean.cpuClock) dict[@"cpuClock"] = clean.cpuClock;
+    if (clean.cpuJIT) dict[@"cpuJIT"] = clean.cpuJIT;
+    if (clean.volumeScale) dict[@"volumeScale"] = clean.volumeScale;
+    if (clean.stretchAudio) dict[@"stretchAudio"] = clean.stretchAudio;
+    if (clean.textureFilter) dict[@"textureFilter"] = clean.textureFilter;
+    if (clean.textureSampling) dict[@"textureSampling"] = clean.textureSampling;
+    if (clean.useCustomTextures) dict[@"useCustomTextures"] = clean.useCustomTextures;
+    [defaults setObject:dict forKey:key];
+}
+
+void RestoreGlobalSettingsAfterGame(FujiBridgeState& state) {
+    FujiSettingsSnapshot* global_copy = nil;
+    {
+        std::lock_guard lock{state.settings_mutex};
+        state.active_game_title_id.store(0, std::memory_order_release);
+        state.active_game_overrides = nil;
+        if (state.global_snapshot) {
+            global_copy = [state.global_snapshot copy];
+        }
+    }
+    Settings::RestoreGlobalState(false);
+    if (global_copy) {
+        ApplySnapshotValuesToCore(global_copy, state, true, false);
+    }
+}
+
+void PersistSnapshotToDefaults(FujiSettingsSnapshot* snapshot, bool persist_api) {
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    if (persist_api) {
+        [defaults setInteger:static_cast<NSInteger>(SanitizeGraphicsAPI(snapshot.graphicsAPI))
+                      forKey:kDefaultsGraphicsAPI];
+    }
+    [defaults setInteger:static_cast<NSInteger>(SanitizeResolutionFactor(snapshot.resolutionFactor))
+                  forKey:kDefaultsResolutionFactor];
+    [defaults setBool:snapshot.enableMetalFXUpscaling forKey:kDefaultsMetalFX];
+    [defaults setBool:snapshot.enableMetalFXFrameInterpolation forKey:kDefaultsMetalFXFrameInterp];
+    [defaults
+        setInteger:static_cast<NSInteger>(SanitizeAnisotropicFiltering(snapshot.anisotropicFiltering))
+            forKey:kDefaultsAnisotropic];
+    [defaults setBool:snapshot.metalAsyncShaderCompilation forKey:kDefaultsMetalAsync];
+    [defaults setBool:snapshot.vulkanAsyncShaderCompilation forKey:kDefaultsVulkanAsync];
+    [defaults setBool:snapshot.useDiskShaderCache forKey:kDefaultsDiskShaderCache];
+    [defaults setBool:snapshot.useVSync forKey:kDefaultsVSync];
+    [defaults setInteger:static_cast<NSInteger>(SanitizeLayoutOption(snapshot.layoutOption))
+                  forKey:kDefaultsLayoutOption];
+    [defaults setBool:snapshot.swapScreen forKey:kDefaultsSwapScreen];
+    [defaults setDouble:static_cast<double>(SanitizeVolume(snapshot.volume))
+                 forKey:kDefaultsVolume];
+    [defaults setBool:snapshot.enableAudioStretching forKey:kDefaultsAudioStretching];
+    [defaults setInteger:static_cast<NSInteger>(snapshot.audioOutputBackend == 1 ? 1 : 0)
+                  forKey:kDefaultsAudioBackend];
+    [defaults setObject:(snapshot.audioOutputDevice.length > 0 ? snapshot.audioOutputDevice : @"Auto")
+                 forKey:kDefaultsAudioDevice];
+    [defaults setBool:snapshot.isNew3DS forKey:kDefaultsIsNew3DS];
+    [defaults setInteger:static_cast<NSInteger>(SanitizeRegionValue(snapshot.regionValue))
+                  forKey:kDefaultsRegionValue];
+    if (persist_api) {
+        [defaults setInteger:SanitizeInitClock(snapshot.initClock) forKey:kDefaultsInitClock];
+        [defaults setObject:[NSNumber numberWithUnsignedLongLong:snapshot.initTime]
+                     forKey:kDefaultsInitTime];
+        [defaults setObject:[NSNumber numberWithLongLong:SanitizeInitTimeOffset(snapshot.initTimeOffset)]
+                     forKey:kDefaultsInitTimeOffset];
+    }
+    [defaults setBool:snapshot.useFrameLimit forKey:kDefaultsUseFrameLimit];
+    [defaults setDouble:SanitizeFrameLimitPercent(snapshot.frameLimitPercent)
+                 forKey:kDefaultsFrameLimitPercent];
+    [defaults setBool:snapshot.preferGamepadInput forKey:kDefaultsPreferGamepad];
+    [defaults setBool:snapshot.enableControllerMotion forKey:kDefaultsEnableControllerMotion];
+    [defaults setBool:snapshot.enableDualSenseTouchpad forKey:kDefaultsEnableDualSenseTouchpad];
+    [defaults setBool:snapshot.enableControllerHaptics forKey:kDefaultsEnableControllerHaptics];
+}
+
+FujiSettingsSnapshot* LoadSnapshotFromDefaults() {
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    FujiSettingsSnapshot* snapshot = MakeDefaultSnapshot();
+
+    const NSInteger raw_api = ReadIntDefault(defaults, kDefaultsGraphicsAPI, 0);
+    snapshot.graphicsAPI = SanitizeGraphicsAPI(raw_api < 0 ? 0u : static_cast<uint32_t>(raw_api));
+
+    const NSInteger raw_res = ReadIntDefault(defaults, kDefaultsResolutionFactor, 0);
+    snapshot.resolutionFactor = SanitizeResolutionFactor(
+        raw_res < 0 ? 0u : static_cast<uint32_t>(raw_res));
+    snapshot.enableMetalFXUpscaling = ReadBoolDefault(defaults, kDefaultsMetalFX, false) ? YES : NO;
+    snapshot.enableMetalFXFrameInterpolation =
+        ReadBoolDefault(defaults, kDefaultsMetalFXFrameInterp, false) ? YES : NO;
+
+    const NSInteger raw_af = ReadIntDefault(
+        defaults, kDefaultsAnisotropic, static_cast<NSInteger>(Settings::AnisotropicFiltering::X16));
+    snapshot.anisotropicFiltering =
+        SanitizeAnisotropicFiltering(raw_af < 0 ? 0u : static_cast<uint32_t>(raw_af));
+
+    snapshot.metalAsyncShaderCompilation =
+        ReadBoolDefault(defaults, kDefaultsMetalAsync, true) ? YES : NO;
+    snapshot.vulkanAsyncShaderCompilation =
+        ReadBoolDefault(defaults, kDefaultsVulkanAsync, false) ? YES : NO;
+    snapshot.useDiskShaderCache =
+        ReadBoolDefault(defaults, kDefaultsDiskShaderCache, true) ? YES : NO;
+    snapshot.useVSync = ReadBoolDefault(defaults, kDefaultsVSync, true) ? YES : NO;
+
+    const NSInteger raw_layout = ReadIntDefault(defaults, kDefaultsLayoutOption, 0);
+    snapshot.layoutOption =
+        SanitizeLayoutOption(raw_layout < 0 ? 0u : static_cast<uint32_t>(raw_layout));
+    snapshot.swapScreen = ReadBoolDefault(defaults, kDefaultsSwapScreen, false) ? YES : NO;
+
+    snapshot.volume = SanitizeVolume(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsVolume, 1.0)));
+    snapshot.enableAudioStretching =
+        ReadBoolDefault(defaults, kDefaultsAudioStretching, false) ? YES : NO;
+    const NSInteger raw_audio_backend = ReadIntDefault(defaults, kDefaultsAudioBackend, 0);
+    snapshot.audioOutputBackend = raw_audio_backend == 1 ? 1u : 0u;
+    NSString* stored_audio_device = [defaults stringForKey:kDefaultsAudioDevice];
+    snapshot.audioOutputDevice =
+        stored_audio_device.length > 0 ? stored_audio_device : @"Auto";
+
+    snapshot.isNew3DS = ReadBoolDefault(defaults, kDefaultsIsNew3DS, true) ? YES : NO;
+    const NSInteger raw_region =
+        ReadIntDefault(defaults, kDefaultsRegionValue, Settings::REGION_VALUE_AUTO_SELECT);
+    snapshot.regionValue = SanitizeRegionValue(static_cast<int32_t>(raw_region));
+    snapshot.initClock = SanitizeInitClock(ReadIntDefault(defaults, kDefaultsInitClock, 0));
+    snapshot.initTime = ReadUInt64Default(defaults, kDefaultsInitTime, kDefaultInitTime);
+    snapshot.initTimeOffset =
+        SanitizeInitTimeOffset(ReadInt64Default(defaults, kDefaultsInitTimeOffset, 0));
+    snapshot.useFrameLimit = ReadBoolDefault(defaults, kDefaultsUseFrameLimit, true) ? YES : NO;
+    snapshot.frameLimitPercent =
+        SanitizeFrameLimitPercent(ReadDoubleDefault(defaults, kDefaultsFrameLimitPercent, 100.0));
+    snapshot.preferGamepadInput = ReadBoolDefault(defaults, kDefaultsPreferGamepad, true) ? YES : NO;
+    snapshot.enableControllerMotion =
+        ReadBoolDefault(defaults, kDefaultsEnableControllerMotion, true) ? YES : NO;
+    snapshot.enableDualSenseTouchpad =
+        ReadBoolDefault(defaults, kDefaultsEnableDualSenseTouchpad, true) ? YES : NO;
+    snapshot.enableControllerHaptics =
+        ReadBoolDefault(defaults, kDefaultsEnableControllerHaptics, true) ? YES : NO;
+
+    return snapshot;
+}
+
+FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
+    FujiSettingsSnapshot* snapshot = [[FujiSettingsSnapshot alloc] init];
+    snapshot.graphicsAPI = SnapshotFromGraphicsAPI(Settings::values.graphics_api.GetValue(true));
+    snapshot.resolutionFactor =
+        SanitizeResolutionFactor(Settings::values.resolution_factor.GetValue(true));
+    snapshot.enableMetalFXUpscaling =
+        Settings::values.enable_metalfx_upscaling.GetValue(true) ? YES : NO;
+    snapshot.enableMetalFXFrameInterpolation =
+        Settings::values.enable_metalfx_frame_interpolation.GetValue(true) ? YES : NO;
+    snapshot.anisotropicFiltering = SanitizeAnisotropicFiltering(
+        static_cast<uint32_t>(Settings::values.metal_anisotropic_filtering.GetValue(true)));
+    snapshot.metalAsyncShaderCompilation =
+        Settings::values.metal_async_shader_compilation.GetValue(true) ? YES : NO;
+    snapshot.vulkanAsyncShaderCompilation =
+        Settings::values.async_shader_compilation.GetValue(true) ? YES : NO;
+    snapshot.useDiskShaderCache =
+        Settings::values.use_disk_shader_cache.GetValue(true) ? YES : NO;
+    snapshot.useVSync = Settings::values.use_vsync.GetValue(true) ? YES : NO;
+    snapshot.layoutOption =
+        SanitizeLayoutOption(static_cast<uint32_t>(Settings::values.layout_option.GetValue(true)));
+    snapshot.swapScreen = Settings::values.swap_screen.GetValue(true) ? YES : NO;
+    snapshot.volume = SanitizeVolume(Settings::values.volume.GetValue(true));
+    snapshot.enableAudioStretching =
+        Settings::values.enable_audio_stretching.GetValue(true) ? YES : NO;
+    snapshot.audioOutputBackend = state.audio_output_backend.load(std::memory_order_acquire);
+    const std::string active_dev = Settings::values.output_device.GetValue();
+    snapshot.audioOutputDevice =
+        !active_dev.empty() ? [NSString stringWithUTF8String:active_dev.c_str()] : @"Auto";
+    snapshot.isNew3DS = Settings::values.is_new_3ds.GetValue(true) ? YES : NO;
+    snapshot.regionValue = SanitizeRegionValue(Settings::values.region_value.GetValue(true));
+    snapshot.initClock =
+        Settings::values.init_clock.GetValue() == Settings::InitClock::FixedTime ? 1 : 0;
+    snapshot.initTime = Settings::values.init_time.GetValue();
+    snapshot.initTimeOffset =
+        SanitizeInitTimeOffset(Settings::values.init_time_offset.GetValue());
+
+    const double core_limit = Settings::values.frame_limit.GetValue(true);
+    snapshot.useFrameLimit = state.use_frame_limit.load(std::memory_order_acquire) && core_limit > 0.0
+                                 ? YES
+                                 : NO;
+    snapshot.frameLimitPercent =
+        core_limit > 0.0 ? SanitizeFrameLimitPercent(core_limit)
+                         : state.frame_limit_percent.load(std::memory_order_acquire);
+    snapshot.preferGamepadInput =
+        state.prefer_gamepad.load(std::memory_order_acquire) ? YES : NO;
+    snapshot.enableControllerMotion =
+        state.enable_controller_motion.load(std::memory_order_acquire) ? YES : NO;
+    snapshot.enableDualSenseTouchpad =
+        state.enable_dualsense_touchpad.load(std::memory_order_acquire) ? YES : NO;
+    snapshot.enableControllerHaptics =
+        state.enable_controller_haptics.load(std::memory_order_acquire) ? YES : NO;
+    return snapshot;
+}
+
+NSString* InstallCheckedCIA(NSString* file, BOOL de, u64 expected, void (^progress)(int)) {
+    using Status = Service::AM::InstallStatus;
+    Status status = Status::ErrorInvalid;
+    std::filesystem::path live, backup;
+    std::optional<CIAPlan> plan;
+    bool verified = false;
+    try {
+        bool compressed = false, bundle = false;
+        const std::string path(file.fileSystemRepresentation);
+        if ([[NSFileManager defaultManager] isReadableFileAtPath:file]) {
+            status = Service::AM::CheckCIAToInstall(path, compressed, bundle);
+        } else {
+            status = Status::ErrorFailedToOpenFile;
+        }
+        if (status == Status::Success) {
+            plan = PlanCIAInstall(path, de);
+            if (plan && expected && plan->tmd.GetTitleID() != expected) {
+                plan->refusal = de ? @"Titel-ID oder Inhaltstyp passt nicht zu diesem Spiel"
+                                   : @"Title ID or content type does not match this game";
+            }
+            if (!plan) {
+                status = Status::ErrorInvalid;
+            }
+        }
+        if (status == Status::Success && !plan->refusal) {
+            const auto dir = Service::AM::GetTitlePath(plan->media_type, plan->tmd.GetTitleID());
+            namespace fs = std::filesystem;
+            live = fs::path(dir) / "content";
+            if (fs::exists(live)) {
+                const auto root = fs::path(FileUtil::GetUserPath(FileUtil::UserPath::UserDir));
+                if (fs::canonical(live) != live.lexically_normal())
+                    throw std::runtime_error("Unsafe content location");
+                for (const auto& entry : fs::recursive_directory_iterator(live)) {
+                    if (entry.is_symlink() || !(entry.is_directory() || entry.is_regular_file()))
+                        throw std::runtime_error("Invalid content directory");
+                }
+                const auto parent = root / "Content Backups" / fmt::format("{:016X}", plan->tmd.GetTitleID());
+                fs::create_directories(parent);
+                if (fs::canonical(parent) != parent.lexically_normal())
+                    throw std::runtime_error("Unsafe backup location");
+                const auto unique = parent / NSUUID.UUID.UUIDString.UTF8String;
+                if (!fs::create_directory(unique)) throw std::runtime_error("Cannot create backup");
+                const auto copy = unique / "content";
+                fs::copy(live, copy, fs::copy_options::recursive);
+                backup = copy;
+            }
+            status = Service::AM::InstallCIA(path, [progress, last = -1](size_t done, size_t total) mutable {
+                const int percent = total ? int(100.0 * done / total) : 0;
+                if (last == percent) return;
+                last = percent;
+                if (progress) progress(percent);
+            });
+            verified = status == Status::Success && IsCIAInstalled(*plan);
+        }
+    } catch (const std::exception&) {
+        status = Status::ErrorAborted;
+    }
+    NSString *message;
+    switch (status) {
+    case Status::Success: message = de ? @"Installiert" : @"Installed"; break;
+    case Status::ErrorEncrypted: message = de ? @"Verschlüsselt, nicht unterstützt" : @"Encrypted, unsupported"; break;
+    case Status::ErrorFailedToOpenFile:
+    case Status::ErrorFileNotFound: message = de ? @"Datei nicht lesbar" : @"Cannot read file"; break;
+    case Status::ErrorCannotCheckBundle:
+    case Status::ErrorInvalid: message = de ? @"Ungültiges CIA-Archiv" : @"Invalid CIA archive"; break;
+    default: message = de ? @"Installation fehlgeschlagen" : @"Installation failed"; break;
+    }
+    NSString *name = file.lastPathComponent;
+    if (plan) {
+        name = [NSString stringWithFormat:@"%@: %@", name, plan->summary];
+        if (plan->refusal) {
+            message = plan->refusal;
+        } else if (status == Status::Success && !verified) {
+            message = de ? @"Bestandsprüfung fehlgeschlagen"
+                         : @"Inventory verification failed";
+        }
+    }
+    if (!backup.empty() && !verified) {
+        // Keep failed output for diagnosis and put the original content back atomically.
+        std::error_code ec;
+        if (std::filesystem::exists(live, ec)) {
+            if (renamex_np(backup.c_str(), live.c_str(), RENAME_SWAP) != 0)
+                ec = std::error_code(errno, std::generic_category());
+        } else if (!ec) {
+            std::filesystem::rename(backup, live, ec);
+        }
+        message = [message stringByAppendingString:ec
+            ? (de ? @" · Sicherung unter Content Backups prüfen" : @" · Check Content Backups")
+            : (de ? @" · Vorheriger Inhalt wiederhergestellt" : @" · Previous content restored")];
+    }
+    return [NSString stringWithFormat:@"%@ — %@", name, message];
+}
+
+} // namespace
+
+@implementation FujiGameMetadata
+
+- (instancetype)initWithPath:(NSString*)path
+                       title:(NSString*)title
+                   longTitle:(NSString*)longTitle
+                   publisher:(NSString*)publisher
+                      region:(NSString*)region
+                    fileType:(NSString*)fileType
+                     titleID:(uint64_t)titleID
+                   extdataID:(uint64_t)extdataID
+                    fileSize:(uint64_t)fileSize
+                    iconRGBA:(NSData*)iconRGBA
+                 isInstalled:(BOOL)isInstalled
+               isApplication:(BOOL)isApplication {
+    self = [super init];
+    if (self) {
+        _path = [path copy];
+        _title = [title copy];
+        _longTitle = [longTitle copy];
+        _publisher = [publisher copy];
+        _region = [region copy];
+        _fileType = [fileType copy];
+        _titleID = titleID;
+        _extdataID = extdataID;
+        _fileSize = fileSize;
+        _iconRGBA = iconRGBA;
+        _isInstalled = isInstalled;
+        _isApplication = isApplication;
+    }
+    return self;
+}
+
+@end
+
+@interface FujiGamePathsInfo ()
+
+- (instancetype)initWithSaveDataPath:(NSString*)saveDataPath
+                      saveDataExists:(BOOL)saveDataExists
+                         extdataPath:(NSString*)extdataPath
+                       extdataExists:(BOOL)extdataExists
+                            modsPath:(NSString*)modsPath
+                          modsExists:(BOOL)modsExists
+                  customTexturesPath:(NSString*)customTexturesPath
+                customTexturesExists:(BOOL)customTexturesExists
+                shaderCacheDirectory:(NSString*)shaderCacheDirectory
+                    shaderCacheBytes:(uint64_t)shaderCacheBytes
+                shaderCacheFileCount:(NSUInteger)shaderCacheFileCount;
+
+@end
+
+@implementation FujiGamePathsInfo
+
+- (instancetype)initWithSaveDataPath:(NSString*)saveDataPath
+                      saveDataExists:(BOOL)saveDataExists
+                         extdataPath:(NSString*)extdataPath
+                       extdataExists:(BOOL)extdataExists
+                            modsPath:(NSString*)modsPath
+                          modsExists:(BOOL)modsExists
+                  customTexturesPath:(NSString*)customTexturesPath
+                customTexturesExists:(BOOL)customTexturesExists
+                shaderCacheDirectory:(NSString*)shaderCacheDirectory
+                    shaderCacheBytes:(uint64_t)shaderCacheBytes
+                shaderCacheFileCount:(NSUInteger)shaderCacheFileCount {
+    self = [super init];
+    if (self) {
+        _saveDataPath = [saveDataPath copy];
+        _saveDataExists = saveDataExists;
+        _extdataPath = [extdataPath copy];
+        _extdataExists = extdataExists;
+        _modsPath = [modsPath copy];
+        _modsExists = modsExists;
+        _customTexturesPath = [customTexturesPath copy];
+        _customTexturesExists = customTexturesExists;
+        _shaderCacheDirectory = [shaderCacheDirectory copy];
+        _shaderCacheBytes = shaderCacheBytes;
+        _shaderCacheFileCount = shaderCacheFileCount;
+    }
+    return self;
+}
+
+@end
+
+@implementation FujiPerGameOverrides
+
+- (id)copyWithZone:(NSZone*)zone {
+    FujiPerGameOverrides* copy = [[[self class] allocWithZone:zone] init];
+    copy.graphicsAPI = _graphicsAPI;
+    copy.resolutionFactor = _resolutionFactor;
+    copy.enableMetalFXUpscaling = _enableMetalFXUpscaling;
+    copy.enableMetalFXFrameInterpolation = _enableMetalFXFrameInterpolation;
+    copy.anisotropicFiltering = _anisotropicFiltering;
+    copy.metalAsyncShaderCompilation = _metalAsyncShaderCompilation;
+    copy.vulkanAsyncShaderCompilation = _vulkanAsyncShaderCompilation;
+    copy.useDiskShaderCache = _useDiskShaderCache;
+    copy.useVSync = _useVSync;
+    copy.layoutOption = _layoutOption;
+    copy.swapScreen = _swapScreen;
+    copy.isNew3DS = _isNew3DS;
+    copy.regionValue = _regionValue;
+    copy.useFrameLimit = _useFrameLimit;
+    copy.frameLimitPercent = _frameLimitPercent;
+    copy.integerScaling = _integerScaling;
+    copy.rotateScreens = _rotateScreens;
+    copy.screenGap = _screenGap;
+    copy.screenRatio = _screenRatio;
+    copy.smallScreenPosition = _smallScreenPosition;
+    copy.hardwareShaders = _hardwareShaders;
+    copy.shaderJIT = _shaderJIT;
+    copy.accurateMultiply = _accurateMultiply;
+    copy.smoothScaling = _smoothScaling;
+    copy.preloadTextures = _preloadTextures;
+    copy.asyncTextures = _asyncTextures;
+    copy.dumpTextures = _dumpTextures;
+    copy.skipRightEye = _skipRightEye;
+    copy.stereoMode = _stereoMode;
+    copy.stereoDepth = _stereoDepth;
+    copy.swapEyes = _swapEyes;
+    copy.cpuClock = _cpuClock;
+    copy.cpuJIT = _cpuJIT;
+    copy.volumeScale = _volumeScale;
+    copy.stretchAudio = _stretchAudio;
+    copy.textureFilter = _textureFilter;
+    copy.textureSampling = _textureSampling;
+    copy.useCustomTextures = _useCustomTextures;
+    return copy;
+}
+
+- (BOOL)hasAnyOverride {
+    return _graphicsAPI != nil || _resolutionFactor != nil || _enableMetalFXUpscaling != nil ||
+           _enableMetalFXFrameInterpolation != nil ||
+           _anisotropicFiltering != nil || _metalAsyncShaderCompilation != nil ||
+           _vulkanAsyncShaderCompilation != nil || _useDiskShaderCache != nil ||
+           _useVSync != nil || _layoutOption != nil || _swapScreen != nil || _isNew3DS != nil ||
+           _regionValue != nil || _useFrameLimit != nil || _frameLimitPercent != nil ||
+           _integerScaling != nil || _rotateScreens != nil || _screenGap != nil ||
+           _screenRatio != nil || _smallScreenPosition != nil || _hardwareShaders != nil ||
+           _shaderJIT != nil || _accurateMultiply != nil || _smoothScaling != nil ||
+           _preloadTextures != nil || _asyncTextures != nil || _dumpTextures != nil ||
+           _cpuClock != nil || _cpuJIT != nil || _volumeScale != nil || _stretchAudio != nil ||
+           _stereoMode != nil || _stereoDepth != nil || _swapEyes != nil ||
+           _skipRightEye != nil || _textureFilter != nil || _textureSampling != nil ||
+           _useCustomTextures != nil;
+}
+
+@end
+
+@implementation FujiSettingsSnapshot
+
+- (id)copyWithZone:(NSZone*)zone {
+    FujiSettingsSnapshot* copy = [[[self class] allocWithZone:zone] init];
+    copy.graphicsAPI = _graphicsAPI;
+    copy.resolutionFactor = _resolutionFactor;
+    copy.enableMetalFXUpscaling = _enableMetalFXUpscaling;
+    copy.enableMetalFXFrameInterpolation = _enableMetalFXFrameInterpolation;
+    copy.anisotropicFiltering = _anisotropicFiltering;
+    copy.metalAsyncShaderCompilation = _metalAsyncShaderCompilation;
+    copy.vulkanAsyncShaderCompilation = _vulkanAsyncShaderCompilation;
+    copy.useDiskShaderCache = _useDiskShaderCache;
+    copy.useVSync = _useVSync;
+    copy.layoutOption = _layoutOption;
+    copy.swapScreen = _swapScreen;
+    copy.volume = _volume;
+    copy.enableAudioStretching = _enableAudioStretching;
+    copy.audioOutputBackend = _audioOutputBackend;
+    copy.audioOutputDevice = _audioOutputDevice ? [_audioOutputDevice copy] : @"Auto";
+    copy.isNew3DS = _isNew3DS;
+    copy.regionValue = _regionValue;
+    copy.initClock = _initClock;
+    copy.initTime = _initTime;
+    copy.initTimeOffset = _initTimeOffset;
+    copy.useFrameLimit = _useFrameLimit;
+    copy.frameLimitPercent = _frameLimitPercent;
+    copy.preferGamepadInput = _preferGamepadInput;
+    copy.enableControllerMotion = _enableControllerMotion;
+    copy.enableDualSenseTouchpad = _enableDualSenseTouchpad;
+    copy.enableControllerHaptics = _enableControllerHaptics;
+    return copy;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _graphicsAPI = 0;
+        _resolutionFactor = 0;
+        _enableMetalFXUpscaling = NO;
+        _enableMetalFXFrameInterpolation = NO;
+        _anisotropicFiltering = static_cast<uint32_t>(Settings::AnisotropicFiltering::X16);
+        _metalAsyncShaderCompilation = YES;
+        _vulkanAsyncShaderCompilation = NO;
+        _useDiskShaderCache = YES;
+        _useVSync = YES;
+        _layoutOption = static_cast<uint32_t>(Settings::LayoutOption::Default);
+        _swapScreen = NO;
+        _volume = 1.0f;
+        _enableAudioStretching = NO;
+        _audioOutputBackend = 0;
+        _audioOutputDevice = @"Auto";
+        _isNew3DS = YES;
+        _regionValue = Settings::REGION_VALUE_AUTO_SELECT;
+        _initClock = 0;
+        _initTime = kDefaultInitTime;
+        _initTimeOffset = 0;
+        _useFrameLimit = YES;
+        _frameLimitPercent = 100.0;
+        _preferGamepadInput = YES;
+        _enableControllerMotion = YES;
+        _enableDualSenseTouchpad = YES;
+        _enableControllerHaptics = YES;
+    }
+    return self;
+}
+
+@end
+
+@interface FujiCountryEntry ()
+
+- (instancetype)initWithCode:(uint8_t)code englishName:(NSString*)englishName;
+
+@end
+
+@implementation FujiCountryEntry
+
+- (instancetype)initWithCode:(uint8_t)code englishName:(NSString*)englishName {
+    self = [super init];
+    if (self) {
+        _code = code;
+        _englishName = [englishName copy];
+    }
+    return self;
+}
+
+@end
+
+@implementation FujiSystemProfile
+
+- (id)copyWithZone:(NSZone*)zone {
+    FujiSystemProfile* copy = [[[self class] allocWithZone:zone] init];
+    copy.username = _username;
+    copy.birthMonth = _birthMonth;
+    copy.birthDay = _birthDay;
+    copy.systemLanguage = _systemLanguage;
+    copy.countryCode = _countryCode;
+    copy.soundOutputMode = _soundOutputMode;
+    copy.playCoins = _playCoins;
+    return copy;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _username = @"AZAHAR";
+        _birthMonth = 11;
+        _birthDay = 7;
+        _systemLanguage = static_cast<NSInteger>(Service::CFG::LANGUAGE_EN);
+        _countryCode = 49;
+        _soundOutputMode = static_cast<NSInteger>(Service::CFG::SOUND_STEREO);
+        _playCoins = 42;
+    }
+    return self;
+}
+
+@end
+
+@implementation FujiControlBinding
+
+- (instancetype)initWithControlID:(NSString*)controlID
+                      displayName:(NSString*)displayName
+                   keyDisplayName:(NSString*)keyDisplayName
+               gamepadDisplayName:(NSString*)gamepadDisplayName
+                       macKeyCode:(uint16_t)macKeyCode {
+    self = [super init];
+    if (self) {
+        _controlID = [controlID copy];
+        _displayName = [displayName copy];
+        _keyDisplayName = [keyDisplayName copy];
+        _gamepadDisplayName = [gamepadDisplayName copy];
+        _macKeyCode = macKeyCode;
+    }
+    return self;
+}
+
+@end
+
+@interface FujiCoreController () {
+    std::unique_ptr<FujiBridgeState> _state;
+    NSArray<FujiGameMetadata*>* _cachedGames;
+}
+@end
+
+@implementation FujiCoreController
+
++ (instancetype)sharedController {
+    static FujiCoreController* instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[FujiCoreController alloc] initPrivate];
+    });
+    return instance;
+}
+
+- (instancetype)initPrivate {
+    self = [super init];
+    if (self) {
+        _state = std::make_unique<FujiBridgeState>();
+        _state->scanner_queue =
+            dispatch_queue_create("io.github.azahar-fuji.library-scanner", DISPATCH_QUEUE_SERIAL);
+        _cachedGames = @[];
+    }
+    return self;
+}
+
+- (void)applyInputProfileLocked {
+    auto keys = _state->key_bindings;
+    auto pad = _state->gamepad_overrides;
+    bool use_pad = _state->prefer_gamepad.load();
+    const u64 title = _state->active_game_title_id.load();
+    NSUserDefaults* defaults = NSUserDefaults.standardUserDefaults;
+    NSString* key = [NSString stringWithFormat:@"sora.mapping.%016llX", (unsigned long long)title];
+    NSString* name = [defaults stringForKey:key];
+    NSData* bytes = [defaults dataForKey:@"sora.input.profiles.v1"];
+    if (title && name.length && bytes) {
+        id profiles = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nullptr];
+        id profile = [profiles isKindOfClass:NSDictionary.class] ? profiles[name] : nil;
+        if ([profile isKindOfClass:NSDictionary.class] &&
+            [profile[@"pad"] isKindOfClass:NSDictionary.class] &&
+            [profile[@"keys"] isKindOfClass:NSDictionary.class] &&
+            [profile[@"preferPad"] isKindOfClass:NSNumber.class]) {
+            use_pad = [profile[@"preferPad"] boolValue];
+            pad.clear();
+            for (auto& [control, code] : keys) {
+                NSString* field = [NSString stringWithUTF8String:control.c_str()];
+                id value = profile[@"keys"][field];
+                if ([value isKindOfClass:NSNumber.class]) code = [value unsignedShortValue];
+                id mapping = profile[@"pad"][field];
+                if ([mapping isKindOfClass:NSString.class]) pad[control] = [mapping UTF8String];
+            }
+        }
+    }
+    Settings::InputProfile active = BuildKeyboardProfile(keys);
+    Settings::values.input_profiles.clear();
+    Settings::values.input_profiles.push_back(active);
+
+    if (use_pad) {
+        Settings::InputProfile gamepad_profile{};
+        const bool use_motion = _state->enable_controller_motion.load(std::memory_order_acquire);
+        const bool use_touchpad = _state->enable_dualsense_touchpad.load(std::memory_order_acquire);
+        if (FujiGameController::TryBuildInputProfile(pad, use_motion,
+                                                     use_touchpad, gamepad_profile) ||
+            TryBuildSDLGamepadProfile(pad, gamepad_profile)) {
+            Settings::values.input_profiles.push_back(gamepad_profile);
+            active = std::move(gamepad_profile);
+        }
+    }
+
+    Settings::values.current_input_profile = std::move(active);
+    Settings::values.current_input_profile_index = 0;
+
+    SyncControllerMotionState(*_state);
+    InputCommon::ReloadInputDevices();
+
+    auto& system = Core::System::GetInstance();
+    if (system.IsPoweredOn()) {
+        if (auto hid = Service::HID::GetModule(system)) {
+            hid->ReloadInputDevices();
+        }
+        if (auto apt = Service::APT::GetModule(system)) {
+            apt->GetAppletManager()->ReloadInputDevices();
+        }
+    }
+}
+
+#ifdef HAVE_COREAUDIO
+static OSStatus GlobalAudioTopologyListener(AudioObjectID /*object_id*/,
+                                            UInt32 /*num_addresses*/,
+                                            const AudioObjectPropertyAddress* /*addresses*/,
+                                            void* /*client_data*/) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:FujiAudioDevicesDidChangeNotification
+                          object:nil];
+    });
+    return noErr;
+}
+#endif
+
+- (void)initializeCore {
+    NSURL* support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
+                                                          inDomains:NSUserDomainMask].firstObject;
+    NSURL* root = [support URLByAppendingPathComponent:@"SORA" isDirectory:YES];
+    [self initializeCoreAtRoot:root];
+}
+
+// The standalone smoke target supplies an isolated temporary directory.
+- (void)initializeCoreAtRoot:(NSURL*)root {
+    if (_state->initialized.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    std::setlocale(LC_ALL, "C");
+
+    if (const auto bundle_dir = FileUtil::GetBundleDirectory()) {
+        FileUtil::SetCurrentDir(bundle_dir.value() + "..");
+    }
+
+    if (!root || ![NSFileManager.defaultManager createDirectoryAtURL:root
+          withIntermediateDirectories:YES attributes:nil error:nil]) {
+        [NSException raise:NSInternalInconsistencyException format:@"Cannot create SORA data folder"];
+    }
+    const std::string user_dir = std::string(root.fileSystemRepresentation) + "/";
+    FileUtil::SetUserPath(user_dir);
+    if (FileUtil::GetUserPath(FileUtil::UserPath::UserDir) != user_dir ||
+        !FileUtil::GetUserPath(FileUtil::UserPath::SDMCDir).starts_with(user_dir)) {
+        [NSException raise:NSInternalInconsistencyException format:@"SORA storage unavailable"];
+    }
+
+    Common::Log::Initialize();
+    Common::Log::Start();
+
+    for (const auto& service_module : Service::service_module_map) {
+        Settings::values.lle_modules.emplace(service_module.name, false);
+    }
+
+    FujiSettingsSnapshot* loaded = LoadSnapshotFromDefaults();
+    {
+        std::lock_guard lock{_state->settings_mutex};
+        _state->global_snapshot = [loaded copy];
+        _state->active_game_title_id.store(0, std::memory_order_release);
+        _state->active_game_overrides = nil;
+    }
+    ApplySnapshotValuesToCore(loaded, *_state, true, false);
+    LoadControlBindingsFromDefaults(*_state);
+
+    InputCommon::Init();
+    FujiGameController::SetHapticsEnabled(
+        _state->enable_controller_haptics.load(std::memory_order_acquire));
+    __weak FujiCoreController* weak_self = self;
+    FujiGameController::Initialize(^{
+        FujiCoreController* strong_self = weak_self;
+        if (!strong_self) {
+            return;
+        }
+        if (strong_self->_state->initialized.load(std::memory_order_acquire)) {
+            [strong_self applyInputProfileLocked];
+        }
+    });
+    [self applyInputProfileLocked];
+
+    auto& system = Core::System::GetInstance();
+    system.RegisterImageInterface(std::make_shared<Frontend::ImageInterface>());
+    Frontend::RegisterDefaultApplets(system);
+    system.RegisterSoftwareKeyboard(
+        std::make_shared<FujiInternal::FujiSoftwareKeyboard>(_state->applet_coordinator));
+    system.RegisterMiiSelector(
+        std::make_shared<FujiInternal::FujiMiiSelector>(_state->applet_coordinator));
+    system.RegisterMicPermissionCheck(&AppleAuthorization::CheckAuthorizationForMicrophone);
+#ifdef HAVE_COREAUDIO
+    if (!_state->audio_listeners_installed) {
+        AudioObjectPropertyAddress devices_addr = {
+            .mSelector = kAudioHardwarePropertyDevices,
+            .mScope = kAudioObjectPropertyScopeGlobal,
+            .mElement = kAudioObjectPropertyElementMain,
+        };
+        AudioObjectPropertyAddress default_addr = {
+            .mSelector = kAudioHardwarePropertyDefaultOutputDevice,
+            .mScope = kAudioObjectPropertyScopeGlobal,
+            .mElement = kAudioObjectPropertyElementMain,
+        };
+        AudioObjectAddPropertyListener(kAudioObjectSystemObject, &devices_addr,
+                                       &GlobalAudioTopologyListener, nullptr);
+        AudioObjectAddPropertyListener(kAudioObjectSystemObject, &default_addr,
+                                       &GlobalAudioTopologyListener, nullptr);
+        _state->audio_listeners_installed = true;
+    }
+#endif
+}
+
+- (void)setUILanguageCode:(NSString*)languageCode {
+    const char* utf8 = languageCode ? [languageCode UTF8String] : "";
+    const bool is_german =
+        utf8 && (utf8[0] == 'd' || utf8[0] == 'D') && (utf8[1] == 'e' || utf8[1] == 'E');
+    _state->ui_language_german.store(is_german, std::memory_order_release);
+}
+
+- (void)scanDirectories:(NSArray<NSString*>*)directories
+       includeInstalled:(BOOL)includeInstalled
+             completion:(void (^)(NSArray<FujiGameMetadata*>* games))completion {
+    [self initializeCore];
+
+    NSArray<NSString*>* dirs_copy = [directories copy];
+    void (^completion_copy)(NSArray<FujiGameMetadata*>*) = [completion copy];
+
+    if (_state->emulation_busy.load(std::memory_order_acquire)) {
+        NSArray<FujiGameMetadata*>* cached = _cachedGames ?: @[];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion_copy(cached);
+        });
+        return;
+    }
+
+    dispatch_async(_state->scanner_queue, ^{
+        NSArray<FujiGameMetadata*>* scanned = FujiInternal::ScanLibraryDirectories(
+            dirs_copy, includeInstalled, _state->emulation_busy);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (scanned != nil) {
+                self->_cachedGames = scanned;
+                completion_copy(scanned);
+            } else {
+                completion_copy(self->_cachedGames ?: @[]);
+            }
+        });
+    });
+}
+
+- (FujiGameMetadata*)metadataForROMPath:(NSString*)path {
+    [self initializeCore];
+    return FujiInternal::ExtractMetadataForROMPath(path, _state->emulation_busy);
+}
+
+- (void)captureScreenshotToURL:(NSURL*)url
+                    completion:(void (^)(BOOL success, NSError* _Nullable error))completion {
+    void (^completion_copy)(BOOL, NSError*) = [completion copy];
+    auto finish_on_main = [completion_copy](BOOL success, NSError* error_obj) {
+        if (!completion_copy) {
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion_copy(success, error_obj);
+        });
+    };
+
+    if (!url || !_state->emulation_busy.load(std::memory_order_acquire)) {
+        finish_on_main(NO, MakeScreenshotError(FujiScreenshotErrorCodeNoRunningGame, nil));
+        return;
+    }
+
+    if (_state->paused.load(std::memory_order_acquire)) {
+        finish_on_main(NO, MakeScreenshotError(FujiScreenshotErrorCodePaused, nil));
+        return;
+    }
+
+    auto& system = Core::System::GetInstance();
+    if (!system.IsPoweredOn()) {
+        finish_on_main(NO, MakeScreenshotError(FujiScreenshotErrorCodeNotReady, nil));
+        return;
+    }
+
+    if (Settings::GetWorkingGraphicsAPI() == Settings::GraphicsAPI::Software) {
+        finish_on_main(
+            NO, MakeScreenshotError(FujiScreenshotErrorCodeUnsupportedInSoftwareRenderer, nil));
+        return;
+    }
+
+    auto& renderer = system.GPU().Renderer();
+    if (renderer.IsScreenshotPending()) {
+        finish_on_main(NO, MakeScreenshotError(FujiScreenshotErrorCodeAlreadyInProgress, nil));
+        return;
+    }
+
+    u32 res_scale = Settings::values.resolution_factor.GetValue();
+    if (res_scale == 0) {
+        res_scale = renderer.GetResolutionScaleFactor();
+    }
+    res_scale = std::max(res_scale, 1u);
+
+    const Layout::FramebufferLayout layout =
+        Layout::FrameLayoutFromResolutionScale(res_scale, false);
+    const u32 width = std::max(layout.width, 1u);
+    const u32 height = std::max(layout.height, 1u);
+
+    auto pixels = std::make_shared<std::vector<u8>>(static_cast<std::size_t>(width) * height * 4u);
+    NSURL* target_url = [url copy];
+
+    renderer.RequestScreenshot(
+        pixels->data(),
+        [pixels, width, height, target_url, completion_copy](bool invert_y) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                @autoreleasepool {
+                    NSBitmapImageRep* rep = [[NSBitmapImageRep alloc]
+                        initWithBitmapDataPlanes:NULL
+                                      pixelsWide:static_cast<NSInteger>(width)
+                                      pixelsHigh:static_cast<NSInteger>(height)
+                                   bitsPerSample:8
+                                 samplesPerPixel:4
+                                        hasAlpha:YES
+                                        isPlanar:NO
+                                  colorSpaceName:NSDeviceRGBColorSpace
+                                     bytesPerRow:0
+                                    bitsPerPixel:32];
+                    unsigned char* dst_base = [rep bitmapData];
+                    const NSInteger dst_stride = [rep bytesPerRow];
+                    if (!rep || !dst_base) {
+                        if (completion_copy) {
+                            NSError* err_obj =
+                                MakeScreenshotError(FujiScreenshotErrorCodeBitmapBufferFailed, nil);
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                completion_copy(NO, err_obj);
+                            });
+                        }
+                        return;
+                    }
+
+                    for (u32 y = 0; y < height; ++y) {
+                        const u32 src_y = invert_y ? (height - 1u - y) : y;
+                        const u8* src =
+                            pixels->data() + static_cast<std::size_t>(src_y) * width * 4u;
+                        unsigned char* dst = dst_base + static_cast<std::size_t>(y) * dst_stride;
+                        for (u32 x = 0; x < width; ++x) {
+                            dst[x * 4u + 0u] = src[x * 4u + 2u];
+                            dst[x * 4u + 1u] = src[x * 4u + 1u];
+                            dst[x * 4u + 2u] = src[x * 4u + 0u];
+                            dst[x * 4u + 3u] = 0xFF;
+                        }
+                    }
+
+                    NSData* png_data = [rep representationUsingType:NSBitmapImageFileTypePNG
+                                                         properties:@{}];
+                    NSError* write_error = nil;
+                    BOOL wrote = png_data != nil &&
+                                 [png_data writeToURL:target_url
+                                              options:NSDataWritingAtomic
+                                                error:&write_error];
+                    NSError* result_error =
+                        wrote ? nil
+                              : MakeScreenshotError(FujiScreenshotErrorCodeWriteFailed,
+                                                    write_error.localizedDescription);
+                    if (completion_copy) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            completion_copy(wrote, result_error);
+                        });
+                    }
+                }
+            });
+        },
+        layout);
+}
+
+- (BOOL)startGameAtPath:(NSString*)path
+             metalLayer:(CAMetalLayer*)metalLayer
+             pixelWidth:(uint32_t)pixelWidth
+            pixelHeight:(uint32_t)pixelHeight
+           backingScale:(float)backingScale
+                  error:(NSError* _Nullable* _Nullable)error {
+    [self initializeCore];
+    [self stopGameSync];
+
+    // Prevent concurrent `Loader::GetLoader` calls against `Core::System::GetInstance()`
+    // by marking emulation busy and draining any active scan on the serial scanner queue.
+    _state->emulation_busy.store(true, std::memory_order_release);
+    dispatch_sync(_state->scanner_queue, ^{});
+
+    auto clear_busy_on_error = false;
+    SCOPE_EXIT({
+        if (clear_busy_on_error) {
+            _state->emulation_busy.store(false, std::memory_order_release);
+        }
+    });
+
+    const std::string path_str = [path UTF8String] ? std::string([path UTF8String]) : "";
+    if (path_str.empty()) {
+        clear_busy_on_error = true;
+        if (error) {
+            const bool is_german = _state->ui_language_german.load(std::memory_order_acquire);
+            *error = [NSError
+                errorWithDomain:@"io.github.azahar-fuji.core"
+                           code:1
+                       userInfo:@{
+                           NSLocalizedDescriptionKey :
+                               (is_german ? @"Leerer ROM-Pfad." : @"Empty ROM path.")
+                       }];
+        }
+        return NO;
+    }
+
+    u64 launch_program_id = 0;
+    if (auto loader = Loader::GetLoader(path_str)) {
+        if (loader->ReadProgramId(launch_program_id) != Loader::ResultStatus::Success) {
+            launch_program_id = 0;
+        }
+    }
+
+    FujiPerGameOverrides* launch_overrides =
+        launch_program_id != 0 ? LoadPerGameOverridesFromDefaults(launch_program_id) : nil;
+    if (launch_overrides && !launch_overrides.hasAnyOverride) {
+        launch_overrides = nil;
+    }
+
+    bool use_custom_textures = false;
+    FujiSettingsSnapshot* effective_snapshot = nil;
+    {
+        std::lock_guard lock{_state->settings_mutex};
+        if (!_state->global_snapshot) {
+            _state->global_snapshot = LoadSnapshotFromDefaults();
+        }
+        _state->active_game_title_id.store(launch_program_id, std::memory_order_release);
+        _state->active_game_overrides = launch_overrides ? [launch_overrides copy] : nil;
+        effective_snapshot = ResolveEffectiveSnapshot(
+            _state->global_snapshot, _state->active_game_overrides, use_custom_textures);
+    }
+
+    Settings::RestoreGlobalState(false);
+    ApplySnapshotValuesToCore(effective_snapshot, *_state, true, use_custom_textures);
+    [self applyInputProfileLocked];
+
+    auto window = std::make_unique<FujiEmuWindow>();
+    window->AttachSurface(metalLayer, pixelWidth, pixelHeight, backingScale, nullptr);
+
+    auto& system = Core::System::GetInstance();
+    system.ApplySettings();
+    Settings::LogSettings();
+
+    const Core::System::ResultStatus load_result = system.Load(*window, path_str, nullptr);
+    if (load_result != Core::System::ResultStatus::Success) {
+        clear_busy_on_error = true;
+        window->DetachSurface(nullptr);
+        RestoreGlobalSettingsAfterGame(*_state);
+        if (error) {
+            const bool is_german = _state->ui_language_german.load(std::memory_order_acquire);
+            NSString* msg =
+                DescribeLoadFailure(load_result, path_str, system.GetStatusDetails(), is_german);
+            *error = [NSError errorWithDomain:@"io.github.azahar-fuji.core"
+                                         code:static_cast<NSInteger>(load_result)
+                                     userInfo:@{NSLocalizedDescriptionKey : msg}];
+        }
+        return NO;
+    }
+
+    {
+        std::lock_guard lock{_state->emu_window_mutex};
+        _state->emu_window = std::move(window);
+    }
+
+    if (_state->applet_coordinator) {
+        _state->applet_coordinator->ResetForNewSession();
+    }
+
+    _state->supports_states.store(system.GetAppLoader().SupportsSaveStates() && launch_program_id != 0 &&
+                                  Settings::values.audio_emulation.GetValue() == Settings::AudioEmulation::HLE);
+    _state->stop_requested.store(false, std::memory_order_release);
+    _state->stop_initiated_by_host.store(false, std::memory_order_release);
+    _state->paused.store(false, std::memory_order_release);
+    SoraPresent::enabled.store(true);
+    SoraPresent::submitted.store(0);
+    _state->presentation_start = std::chrono::steady_clock::now();
+    _state->cached_displayed_fps.store(0);
+    _state->cached_fps.store(0.0, std::memory_order_relaxed);
+    _state->cached_speed.store(0.0, std::memory_order_relaxed);
+    SyncControllerMotionState(*_state);
+
+    FujiBridgeState* state_ptr = _state.get();
+    _state->emu_thread = std::thread([state_ptr]() {
+        Common::SetCurrentThreadName("EmuThread");
+#ifdef __APPLE__
+        // The emulation loop must always outrank Metal shader worker threads so P-cores stay
+        // available for emulation and audio during big shader-compile waves.
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+#if MICROPROFILE_ENABLED
+        MicroProfileOnThreadCreate("EmuThread");
+        SCOPE_EXIT({ MicroProfileOnThreadExit(); });
+#endif
+
+        std::unique_ptr<Frontend::GraphicsContext::Scoped> scope;
+        {
+            std::lock_guard lock{state_ptr->emu_window_mutex};
+            if (state_ptr->emu_window) {
+                scope = std::make_unique<Frontend::GraphicsContext::Scoped>(
+                    state_ptr->emu_window->Acquire());
+            }
+        }
+
+        auto& sys = Core::System::GetInstance();
+        if (Settings::values.custom_textures && Settings::values.preload_textures) {
+            sys.CustomTexManager().PreloadTextures(state_ptr->stop_requested, {});
+        }
+
+        u64 program_id = 0;
+        sys.GetAppLoader().ReadProgramId(program_id);
+        sys.GPU().ApplyPerProgramSettings(program_id);
+        sys.GPU().Renderer().Rasterizer()->SetSwitchDiskResourcesCallback({});
+        sys.GPU().Renderer().Rasterizer()->LoadDefaultDiskResources(state_ptr->stop_requested, {});
+        sys.RegisterCoreLoopThreadId();
+
+        SoraToolsStart();
+        bool sent_state = false;
+        std::string stop_error_message;
+        while (!state_ptr->stop_requested.load(std::memory_order_acquire)) {
+            if (state_ptr->paused.load(std::memory_order_acquire)) {
+                std::unique_lock lock{state_ptr->state_mutex};
+                state_ptr->state_cv.wait(lock, [state_ptr]() {
+                    return !state_ptr->paused.load(std::memory_order_acquire) ||
+                           state_ptr->stop_requested.load(std::memory_order_acquire);
+                });
+                continue;
+            }
+
+            Core::System::ResultStatus run_result = Core::System::ResultStatus::Success;
+            @autoreleasepool {
+                SoraToolsPump();
+                const int command = state_ptr->state_command.load();
+                if (command && !sent_state) {
+                    sent_state = sys.SendSignal(command < 0 ? Core::System::Signal::Load
+                                                           : Core::System::Signal::Save,
+                                                static_cast<u32>(std::abs(command)));
+                }
+                run_result = sys.RunLoop();
+                using Result = Core::System::ResultStatus;
+                const bool failed = run_result == Result::ErrorSavestate ||
+                                    run_result == Result::ErrorSavestateBuildMismatch;
+                if (sent_state && (failed || !sys.HasPendingStateRequest())) {
+                    NSString* message = failed ? [NSString stringWithUTF8String:sys.GetStatusDetails().c_str()] : @"";
+                    // Loading jumps guest time. Start a new sampling interval before
+                    // the UI can poll again, excluding serialization and backup time.
+                    if (!failed && sys.IsPoweredOn()) {
+                        (void)sys.GetAndResetPerfStats();
+                    }
+                    state_ptr->state_command.store(0);
+                    sent_state = false;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [NSNotificationCenter.defaultCenter postNotificationName:@"SoraStateResult"
+                            object:nil userInfo:@{@"command": @(command), @"error": message ?: @"State error"}];
+                    });
+                    if (failed && sys.GetSaveStateStatus() == Core::System::SaveStateStatus::NONE) {
+                        run_result = Result::Success;
+                    }
+                }
+            }
+            if (run_result == Core::System::ResultStatus::ShutdownRequested) {
+                break;
+            }
+            if (run_result != Core::System::ResultStatus::Success) {
+                stop_error_message = sys.GetStatusDetails();
+                if (stop_error_message.empty()) {
+                    const bool is_german =
+                        state_ptr->ui_language_german.load(std::memory_order_acquire);
+                    stop_error_message =
+                        is_german
+                            ? fmt::format("Die Emulation wurde unerwartet beendet (Status {})",
+                                          static_cast<u32>(run_result))
+                            : fmt::format("Emulation stopped unexpectedly (status {})",
+                                          static_cast<u32>(run_result));
+                }
+                break;
+            }
+        }
+
+        state_ptr->supports_states.store(false);
+        state_ptr->state_command.store(0);
+        SoraToolsStop();
+        scope.reset();
+        sys.Shutdown();
+        sys.EjectCartridge();
+        RestoreGlobalSettingsAfterGame(*state_ptr);
+
+        const bool host_stopped = state_ptr->stop_initiated_by_host.load(std::memory_order_acquire);
+        state_ptr->emulation_busy.store(false, std::memory_order_release);
+        FujiGameController::SetMotionSensorsActive(false);
+
+        if (!host_stopped) {
+            NSString* err_ns =
+                !stop_error_message.empty()
+                    ? [NSString stringWithUTF8String:stop_error_message.c_str()]
+                    : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSDictionary* info = err_ns ? @{@"error" : err_ns} : nil;
+                [[NSNotificationCenter defaultCenter]
+                    postNotificationName:FujiEmulationDidStopNotification
+                                  object:nil
+                                userInfo:info];
+            });
+        }
+    });
+
+    return YES;
+}
+
+- (void)updateSpeedOverride:(BOOL)active {
+    if (active) {
+        NSUserDefaults* prefs = NSUserDefaults.standardUserDefaults;
+        const double multiplier = [prefs doubleForKey:@"sora.forwardMultiplier"];
+        const double base = _state->use_frame_limit.load() ? _state->frame_limit_percent.load() : 0;
+        Settings::fast_forward_limit.store(multiplier >= 1 && multiplier <= 16 ? base * multiplier : 0);
+        Settings::mute_fast_forward.store([prefs boolForKey:@"sora.muteForward"]);
+    }
+    Settings::unlimited_hotkey.store(active, std::memory_order_release);
+}
+
+- (void)setPaused:(BOOL)paused {
+    {
+        std::lock_guard lock{_state->state_mutex};
+        _state->paused.store(paused ? true : false, std::memory_order_release);
+    }
+    SyncControllerMotionState(*_state);
+    _state->state_cv.notify_all();
+}
+
+- (void)refreshScreenGeometry {
+    ApplyScreenGeometry(CurrentProfile(*_state));
+    std::lock_guard lock{_state->emu_window_mutex};
+    if (_state->emu_window) _state->emu_window->RefreshLayout();
+}
+
+- (void)setGuestInputEnabled:(BOOL)enabled {
+    InputCommon::guest_input_enabled.store(enabled, std::memory_order_relaxed);
+}
+
+- (double)currentFrameMilliseconds {
+    return _state->cached_ms.load();
+}
+
+- (NSArray<NSNumber*>*)soraCacheStats:(uint64_t)title {
+    return @[@(SoraCache::Hits()), @(SoraCache::Misses()), @(SoraCache::MemoryUsed()),
+             @(_state->active_game_title_id.load())];
+}
+- (void)clearSoraCache:(uint64_t)title {
+    SoraCache::Clear(title);
+}
+- (NSArray<NSDictionary<NSString*,NSString*>*>*)soraTextures {
+    NSMutableArray* rows = [NSMutableArray array];
+    std::lock_guard lock(SoraInspector::mutex);
+    for (auto& [key, e] : SoraInspector::entries) {
+        [rows addObject:@{@"id":@(key).stringValue, @"title":@(SoraInspector::last_title).stringValue,
+                          @"width":@(e->width).stringValue, @"height":@(e->height).stringValue,
+                          @"format":@(e->format).stringValue, @"mode":@(e->mode).stringValue,
+                          @"enhanced":SoraInspector::previews.contains(key) ? @"1" : @"0"}];
+    }
+    return rows;
+}
+
+- (NSData*)soraTexturePNG:(NSString*)identifier {
+    if ([identifier hasPrefix:@"enhanced:"]) {
+        std::shared_ptr<const SoraInspector::Preview> preview;
+        {
+            std::lock_guard lock(SoraInspector::mutex);
+            auto it = SoraInspector::previews.find(strtoull(identifier.UTF8String+9, nullptr, 10));
+            if (it == SoraInspector::previews.end()) return nil;
+            preview = it->second;
+        }
+        NSBitmapImageRep* bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nil
+            pixelsWide:preview->width pixelsHigh:preview->height bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+            isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
+            bytesPerRow:preview->width*4 bitsPerPixel:32];
+        auto* out = bitmap.bitmapData;
+        if (!out) return nil;
+        const size_t row = preview->width * 4;
+        for (unsigned y = 0; y < preview->height; ++y)
+            memcpy(out + y*row, preview->rgba.data() + (preview->height-1-y)*row, row);
+        return [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    }
+    std::shared_ptr<const SoraInspector::Entry> entry;
+    {
+        std::lock_guard lock(SoraInspector::mutex);
+        auto it = SoraInspector::entries.find(strtoull(identifier.UTF8String, nullptr, 10));
+        if (it == SoraInspector::entries.end()) return nil;
+        entry = it->second;
+    }
+    Pica::Texture::TextureInfo info{};
+    info.width = entry->width;
+    info.height = entry->height;
+    info.format = static_cast<Pica::TexturingRegs::TextureFormat>(entry->format);
+    info.SetDefaultStride();
+    if (info.stride * (info.height / 8) > entry->tiles.size()) return nil;
+    NSBitmapImageRep* bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nil
+        pixelsWide:info.width pixelsHigh:info.height bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+        isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
+        bytesPerRow:info.width*4 bitsPerPixel:32];
+    auto* out = bitmap.bitmapData;
+    if (!out) return nil;
+    for (unsigned y = 0; y < info.height; ++y) {
+        for (unsigned x = 0; x < info.width; ++x) {
+            const auto v = Pica::Texture::LookupTexture(entry->tiles.data(), x, y, info);
+            memcpy(out, &v, 4);
+            out += 4;
+        }
+    }
+    return [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+}
+
+- (void)refreshSoraPost:(float)split {
+    ReadSoraGraphics(_state->active_game_title_id.load(),false,split);
+}
+
+- (NSInteger)activeRenderer {
+    return SnapshotFromGraphicsAPI(Settings::GetWorkingGraphicsAPI());
+}
+
+// Headless acceptance checks read the active renderer, independent of stored preferences.
+- (BOOL)unlimitedAtScale:(NSInteger)scale {
+    auto& sys = Core::System::GetInstance();
+    return sys.IsPoweredOn() && Settings::GetFrameLimit() == 0 &&
+           sys.GPU().Renderer().GetResolutionScaleFactor() == scale;
+}
+
+- (double)requestedSpeed {
+    if (Settings::unlimited_hotkey.load()) return Settings::fast_forward_limit.load();
+    return _state->use_frame_limit.load() ? _state->frame_limit_percent.load() : 0;
+}
+
+- (void)stopGameSync {
+    [self updateSpeedOverride:NO];
+    _state->stop_initiated_by_host.store(true, std::memory_order_release);
+    {
+        std::lock_guard lock{_state->state_mutex};
+        _state->stop_requested.store(true, std::memory_order_release);
+        _state->paused.store(false, std::memory_order_release);
+    }
+    Core::System::GetInstance().frame_limiter.SetFrameAdvancing(false);
+    _state->state_cv.notify_all();
+    if (_state->applet_coordinator) {
+        _state->applet_coordinator->CancelAll();
+    }
+
+    if (_state->emu_thread.joinable()) {
+        _state->emu_thread.join();
+    }
+
+    {
+        std::lock_guard lock{_state->emu_window_mutex};
+        if (_state->emu_window) {
+            _state->emu_window->DetachSurface(nullptr);
+            _state->emu_window.reset();
+        }
+    }
+
+    RestoreGlobalSettingsAfterGame(*_state);
+
+    _state->emulation_busy.store(false, std::memory_order_release);
+    FujiGameController::SetMotionSensorsActive(false);
+    _state->cached_fps.store(0.0, std::memory_order_relaxed);
+    _state->cached_speed.store(0.0, std::memory_order_relaxed);
+}
+
+- (void)shutdownApp {
+    [self cancelGamepadInputCapture];
+    [self stopGameSync];
+    if (_state->applet_coordinator) {
+        _state->applet_coordinator->ClearHandlers();
+    }
+    if (_state->initialized.exchange(false, std::memory_order_acq_rel)) {
+#ifdef HAVE_COREAUDIO
+        if (_state->audio_listeners_installed) {
+            AudioObjectPropertyAddress devices_addr = {
+                .mSelector = kAudioHardwarePropertyDevices,
+                .mScope = kAudioObjectPropertyScopeGlobal,
+                .mElement = kAudioObjectPropertyElementMain,
+            };
+            AudioObjectPropertyAddress default_addr = {
+                .mSelector = kAudioHardwarePropertyDefaultOutputDevice,
+                .mScope = kAudioObjectPropertyScopeGlobal,
+                .mElement = kAudioObjectPropertyElementMain,
+            };
+            AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &devices_addr,
+                                              &GlobalAudioTopologyListener, nullptr);
+            AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &default_addr,
+                                              &GlobalAudioTopologyListener, nullptr);
+            _state->audio_listeners_installed = false;
+        }
+#endif
+        FujiGameController::Shutdown();
+        InputCommon::Shutdown();
+        Common::Log::Stop();
+    }
+}
+
+- (void)updateDrawableSizeWithPixelWidth:(uint32_t)pixelWidth
+                             pixelHeight:(uint32_t)pixelHeight
+                            backingScale:(float)backingScale {
+    std::lock_guard lock{_state->emu_window_mutex};
+    if (_state->emu_window) {
+        _state->emu_window->UpdateDrawableSize(pixelWidth, pixelHeight, backingScale,
+                                               &Core::System::GetInstance());
+    }
+}
+
+- (void)detachSurface {
+    std::lock_guard lock{_state->emu_window_mutex};
+    if (_state->emu_window) {
+        _state->emu_window->DetachSurface(&Core::System::GetInstance());
+    }
+}
+
+- (void)touchBeganAtPixelX:(uint32_t)x pixelY:(uint32_t)y {
+    std::lock_guard lock{_state->emu_window_mutex};
+    if (_state->emu_window) {
+        _state->emu_window->TouchPressed(x, y);
+    }
+}
+
+- (void)touchMovedAtPixelX:(uint32_t)x pixelY:(uint32_t)y {
+    std::lock_guard lock{_state->emu_window_mutex};
+    if (_state->emu_window) {
+        _state->emu_window->TouchMoved(x, y);
+    }
+}
+
+- (void)touchEnded {
+    std::lock_guard lock{_state->emu_window_mutex};
+    if (_state->emu_window) {
+        _state->emu_window->TouchReleased();
+    }
+}
+
+- (void)keyDownWithKeyCode:(uint16_t)macKeyCode {
+    if (auto* keyboard = InputCommon::GetKeyboard()) {
+        keyboard->PressKey(TranslateMacKeyCode(macKeyCode));
+    }
+}
+
+- (void)keyUpWithKeyCode:(uint16_t)macKeyCode {
+    if (auto* keyboard = InputCommon::GetKeyboard()) {
+        keyboard->ReleaseKey(TranslateMacKeyCode(macKeyCode));
+    }
+}
+
+- (void)pollPerfStats {
+    if (!_state->emulation_busy.load(std::memory_order_acquire)) {
+        _state->cached_fps.store(0.0, std::memory_order_relaxed);
+        _state->cached_speed.store(0.0, std::memory_order_relaxed);
+        return;
+    }
+
+    // State commands are submitted on this thread. The emulation thread
+    // releases the command only after restoring the clock and counters.
+    if (_state->state_command.load() != 0) return;
+    auto& system = Core::System::GetInstance();
+    if (!system.IsPoweredOn()) {
+        return;
+    }
+    const auto stats = system.GetAndResetPerfStats();
+    _state->cached_ms.store(stats.time_vblank_interval * 1000.0);
+    const auto now = std::chrono::steady_clock::now();
+    const double elapsed = std::chrono::duration<double>(now - _state->presentation_start).count();
+    _state->presentation_start = now;
+    const auto submissions = SoraPresent::submitted.exchange(0);
+    _state->cached_fps.store(stats.game_fps, std::memory_order_relaxed);
+    _state->cached_displayed_fps.store(elapsed > 0 ? submissions / elapsed : 0);
+    _state->cached_fi_active.store(Core::PerfStats::frame_interpolation_active.load());
+    _state->cached_speed.store(stats.emulation_speed * 100.0, std::memory_order_relaxed);
+}
+
+- (double)currentDisplayedFPS {
+    return _state->cached_displayed_fps.load(std::memory_order_relaxed);
+}
+
+- (BOOL)isFrameInterpolationActive {
+    return _state->cached_fi_active.load(std::memory_order_relaxed) ? YES : NO;
+}
+
+- (double)currentFPS {
+    return _state->cached_fps.load(std::memory_order_relaxed);
+}
+
+- (double)currentEmulationSpeed {
+    return _state->cached_speed.load(std::memory_order_relaxed);
+}
+
+// Shared by the modal importer and the isolated command-line test.
+- (NSString*)installSingleCIAForTesting:(NSString*)path {
+    return InstallCheckedCIA(path, NO, 0, nil);
+}
+
+- (BOOL)isInstallingContent {
+    return _state && _state->installing_content;
+}
+
+// Run the import on the serial library queue. Keep AppKit responsive but prevent
+// launching a game or scanning a partially written title during the import.
+- (NSArray<NSString *> *)installCIAPaths:(NSArray<NSString *> *)paths german:(BOOL)de {
+    return [self installCIAPaths:paths german:de expectedTitle:0];
+}
+
+- (NSArray<NSString*>*)installCIAPaths:(NSArray<NSString*>*)paths german:(BOOL)de
+                         expectedTitle:(uint64_t)expected {
+    if (paths.count == 0 || [self isRunning] || [self isInstallingContent]) return @[];
+    _state->installing_content = true;
+    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 440, 92)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    panel.title = de ? @"CIA installieren" : @"Install CIA";
+    panel.releasedWhenClosed = NO;
+    NSTextField *label = [NSTextField labelWithString:@""];
+    label.frame = NSMakeRect(20, 49, 400, 22);
+    label.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [panel.contentView addSubview:label];
+    NSProgressIndicator *bar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20, 20, 400, 18)];
+    bar.indeterminate = NO;
+    bar.maxValue = 100;
+    [panel.contentView addSubview:bar];
+    [panel center];
+    NSMutableArray<NSString *> *results = [NSMutableArray array];
+    auto onModal = ^(void (^work)(void)) {
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), (__bridge CFStringRef)NSModalPanelRunLoopMode, work);
+        CFRunLoopWakeUp(CFRunLoopGetMain());
+    };
+    dispatch_async(_state->scanner_queue, ^{
+        for (NSUInteger i = 0; i < paths.count; ++i) {
+            NSString *file = paths[i];
+            onModal(^{
+                label.stringValue = [NSString stringWithFormat:@"%lu/%lu  %@", (unsigned long)i+1,
+                    (unsigned long)paths.count, file.lastPathComponent];
+                bar.doubleValue = 0;
+            });
+            NSString* result = InstallCheckedCIA(file, de, expected, ^(int percent) {
+                onModal(^{ bar.doubleValue = percent; });
+            });
+            [results addObject:result];
+        }
+        onModal(^{ [NSApp stopModal]; });
+    });
+    [NSApp runModalForWindow:panel];
+    [panel orderOut:nil];
+    _state->installing_content = false;
+    return [results copy];
+}
+
+- (BOOL)isRunning {
+    return _state->emulation_busy.load(std::memory_order_acquire) ? YES : NO;
+}
+
+- (BOOL)isPaused {
+    return _state->paused.load(std::memory_order_acquire) ? YES : NO;
+}
+
+- (BOOL)hasConnectedGamepad {
+    return (FujiGameController::HasConnectedController() || HasSDLGamepadConnected()) ? YES : NO;
+}
+
+- (nullable NSString*)connectedGamepadName {
+    const auto gc_status = FujiGameController::GetStatus();
+    if (gc_status.connected) {
+        NSString* name = [NSString stringWithUTF8String:gc_status.name.c_str()];
+        return name.length > 0 ? name : @"Game Controller";
+    }
+    return ConnectedSDLGamepadName();
+}
+
+- (BOOL)connectedGamepadIsNative {
+    return FujiGameController::HasConnectedController() ? YES : NO;
+}
+
+- (float)connectedGamepadBatteryLevel {
+    return FujiGameController::GetStatus().battery_level;
+}
+
+- (NSInteger)connectedGamepadBatteryState {
+    return static_cast<NSInteger>(FujiGameController::GetStatus().battery_state);
+}
+
+- (BOOL)connectedGamepadSupportsMotion {
+    return FujiGameController::GetStatus().has_motion ? YES : NO;
+}
+
+- (BOOL)connectedGamepadSupportsTouchpad {
+    return FujiGameController::GetStatus().has_touchpad ? YES : NO;
+}
+
+- (BOOL)connectedGamepadSupportsHaptics {
+    return FujiGameController::GetStatus().has_haptics ? YES : NO;
+}
+
+- (void)testConnectedGamepadHaptics {
+    FujiGameController::PlayHapticPulse(0.75f, 0.55f, 0.14f);
+}
+
+- (BOOL)preferGamepadInput {
+    return _state->prefer_gamepad.load(std::memory_order_acquire) ? YES : NO;
+}
+
+- (void)setPreferGamepadInput:(BOOL)preferGamepadInput {
+    const bool enabled = preferGamepadInput ? true : false;
+    _state->prefer_gamepad.store(enabled, std::memory_order_release);
+    [[NSUserDefaults standardUserDefaults] setBool:preferGamepadInput forKey:kDefaultsPreferGamepad];
+    if (_state->initialized.load(std::memory_order_acquire)) {
+        [self applyInputProfileLocked];
+    }
+}
+
+- (NSArray<FujiControlBinding*>*)controlBindings {
+    [self initializeCore];
+
+    Settings::InputProfile gamepad_profile{};
+    const bool use_motion = _state->enable_controller_motion.load(std::memory_order_acquire);
+    const bool use_touchpad = _state->enable_dualsense_touchpad.load(std::memory_order_acquire);
+    const bool using_gc = FujiGameController::TryBuildInputProfile(
+        _state->gamepad_overrides, use_motion, use_touchpad, gamepad_profile);
+    const bool has_gamepad_profile =
+        using_gc || TryBuildSDLGamepadProfile(_state->gamepad_overrides, gamepad_profile);
+
+    auto format_button = [](const Common::ParamPackage& pkg) -> std::string {
+        if (pkg.Get("engine", "") == "gc") {
+            return FujiGameController::ButtonToText(pkg);
+        }
+        return InputCommon::ButtonToText(pkg);
+    };
+    auto format_analog = [](const Common::ParamPackage& pkg, const std::string& dir) -> std::string {
+        const std::string engine = pkg.Get("engine", "");
+        if (engine == "gc") {
+            return FujiGameController::AnalogToText(pkg, dir);
+        }
+        if (engine == "analog_from_button") {
+            const Common::ParamPackage dir_pkg(pkg.Get(dir, ""));
+            if (dir_pkg.Get("engine", "") == "gc") {
+                return FujiGameController::ButtonToText(dir_pkg);
+            }
+        }
+        return InputCommon::AnalogToText(pkg, dir);
+    };
+
+    NSMutableArray<FujiControlBinding*>* result =
+        [[NSMutableArray alloc] initWithCapacity:kControlDescriptors.size()];
+
+    for (const auto& desc : kControlDescriptors) {
+        const uint16_t key_code =
+            LookupKeyCode(_state->key_bindings, desc.control_id, desc.default_key_code);
+        const std::string key_label = MacKeyCodeToDisplayString(key_code);
+
+        std::string gp_raw;
+        if (has_gamepad_profile) {
+            if (desc.native_button < Settings::NativeButton::NumButtons) {
+                gp_raw = format_button(
+                    Common::ParamPackage{gamepad_profile.buttons[desc.native_button]});
+            } else if (desc.analog_dir != nullptr) {
+                gp_raw = format_analog(
+                    Common::ParamPackage{
+                        gamepad_profile.analogs[Settings::NativeAnalog::CirclePad]},
+                    desc.analog_dir);
+            }
+        } else if (const auto it = _state->gamepad_overrides.find(desc.control_id);
+                   it != _state->gamepad_overrides.end() && !it->second.empty()) {
+            gp_raw = format_button(Common::ParamPackage{it->second});
+        }
+        const std::string gp_label = PrettifyGamepadText(std::move(gp_raw));
+
+        NSString* cid = [NSString stringWithUTF8String:desc.control_id];
+        NSString* name = [NSString stringWithUTF8String:desc.display_name];
+        NSString* key_ns = [NSString stringWithUTF8String:key_label.c_str()] ?: @"?";
+        NSString* gp_ns = [NSString stringWithUTF8String:gp_label.c_str()] ?: @"—";
+
+        [result addObject:[[FujiControlBinding alloc] initWithControlID:cid
+                                                            displayName:name
+                                                         keyDisplayName:key_ns
+                                                     gamepadDisplayName:gp_ns
+                                                             macKeyCode:key_code]];
+    }
+    return [result copy];
+}
+
+- (void)setKeyboardKeyCode:(uint16_t)macKeyCode forControlID:(NSString*)controlID {
+    [self initializeCore];
+    const char* utf8 = [controlID UTF8String];
+    if (!utf8 || !FindControlDescriptor(utf8)) {
+        return;
+    }
+
+    const uint16_t normalized = static_cast<uint16_t>(TranslateMacKeyCode(macKeyCode));
+    const std::string cid_str(utf8);
+    _state->key_bindings[cid_str] = normalized;
+    PersistKeyBindingToDefaults(cid_str, normalized);
+    [self applyInputProfileLocked];
+}
+
+- (void)beginGamepadInputCapture {
+    [self initializeCore];
+    [self cancelGamepadInputCapture];
+    if (FujiGameController::HasConnectedController()) {
+        _state->active_capture_uses_gc = true;
+        FujiGameController::BeginInputCapture();
+        return;
+    }
+    _state->active_capture_uses_gc = false;
+    _state->active_pollers =
+        InputCommon::Polling::GetPollers(InputCommon::Polling::DeviceType::Button);
+    for (auto& poller : _state->active_pollers) {
+        poller->Start();
+    }
+}
+
+- (BOOL)pollGamepadCaptureForControlID:(NSString*)controlID {
+    const char* utf8 = [controlID UTF8String];
+    if (!utf8 || !FindControlDescriptor(utf8)) {
+        return NO;
+    }
+
+    if (_state->active_capture_uses_gc) {
+        Common::ParamPackage param = FujiGameController::PollInputCapture();
+        if (!param.Has("engine") || !param.Has("down")) {
+            return NO;
+        }
+        param.Erase("down");
+        const std::string serialized = param.Serialize();
+        const std::string cid_str(utf8);
+        _state->gamepad_overrides[cid_str] = serialized;
+        PersistGamepadOverrideToDefaults(cid_str, serialized);
+        [self cancelGamepadInputCapture];
+        FujiGameController::PlayConfirmationHaptic();
+        [self applyInputProfileLocked];
+        return YES;
+    }
+
+    if (_state->active_pollers.empty()) {
+        return NO;
+    }
+
+    for (auto& poller : _state->active_pollers) {
+        Common::ParamPackage param = poller->GetNextInput();
+        if (!param.Has("engine") || !param.Has("down")) {
+            continue;
+        }
+        param.Erase("down");
+        const std::string serialized = param.Serialize();
+        const std::string cid_str(utf8);
+        _state->gamepad_overrides[cid_str] = serialized;
+        PersistGamepadOverrideToDefaults(cid_str, serialized);
+        [self cancelGamepadInputCapture];
+        [self applyInputProfileLocked];
+        return YES;
+    }
+    return NO;
+}
+
+- (void)cancelGamepadInputCapture {
+    if (_state->active_capture_uses_gc) {
+        FujiGameController::CancelInputCapture();
+        _state->active_capture_uses_gc = false;
+    }
+    for (auto& poller : _state->active_pollers) {
+        if (poller) {
+            poller->Stop();
+        }
+    }
+    _state->active_pollers.clear();
+}
+
+- (NSInteger)copyFujiPreferences {
+    if ([self isRunning]) return -1;
+    NSUserDefaults* defaults = NSUserDefaults.standardUserDefaults;
+    NSDictionary* source = [defaults persistentDomainForName:@"io.github.azahar-fuji.native"];
+    NSMutableDictionary* accepted = [NSMutableDictionary dictionary];
+    for (NSString* key in @[kDefaultsMetalAsync, kDefaultsVulkanAsync, kDefaultsDiskShaderCache,
+                            kDefaultsVSync, kDefaultsSwapScreen, kDefaultsAudioStretching,
+                            kDefaultsPreferGamepad, kDefaultsEnableControllerMotion,
+                            kDefaultsEnableDualSenseTouchpad, kDefaultsEnableControllerHaptics]) {
+        id value = source[key];
+        if ([value isEqual:@YES] || [value isEqual:@NO]) accepted[key] = value;
+    }
+    for (const auto& descriptor : kControlDescriptors) {
+        NSString* cid = [NSString stringWithUTF8String:descriptor.control_id];
+        NSString* key = [kDefaultsKeyboardPrefix stringByAppendingString:cid];
+        NSNumber* code = source[key];
+        if ([code isKindOfClass:NSNumber.class] && code.doubleValue == code.integerValue &&
+            code.integerValue >= 0 && code.integerValue <= 127) accepted[key] = code;
+        key = [kDefaultsGamepadPrefix stringByAppendingString:cid];
+        NSString* mapping = source[key];
+        if (![mapping isKindOfClass:NSString.class] || mapping.length > 1024 ||
+            !mapping.UTF8String || ![mapping canBeConvertedToEncoding:NSASCIIStringEncoding]) continue;
+        const Common::ParamPackage param{std::string(mapping.UTF8String)};
+        const auto engine = param.Get("engine", "");
+        if (engine == "gc" || engine == "sdl") accepted[key] = mapping;
+    }
+    NSInteger copied = 0;
+    for (NSString* key in accepted) {
+        if ([defaults objectForKey:key]) continue;
+        [defaults setObject:accepted[key] forKey:key];
+        ++copied;
+    }
+    if (copied) {
+        [self applySettingsSnapshot:LoadSnapshotFromDefaults()];
+        [self reloadControlBindings];
+    }
+    return copied;
+}
+
+- (void)reloadControlBindings {
+    [self initializeCore];
+    [self cancelGamepadInputCapture];
+    LoadControlBindingsFromDefaults(*_state);
+    [self applyInputProfileLocked];
+}
+
+- (BOOL)supportsStates {
+    return [self isRunning] && _state->supports_states.load();
+}
+
+- (BOOL)stateHeaderMatches:(uint64_t)title slot:(NSInteger)slot {
+    if (!title || slot < 1 || slot > 13) return NO;
+    const auto info = Core::GetSaveStateInfo(title, 0, static_cast<u32>(slot));
+    return info.slot == slot && info.status == Core::SaveStateInfo::ValidationStatus::OK;
+}
+
+- (BOOL)requestState:(NSInteger)slot load:(BOOL)load {
+    if (![self supportsStates]) return NO;
+    if (![self isRunning] || [self isPaused] || slot < 1 || (slot != 13 && slot > (load ? 12 : 10))) return NO;
+    int empty = 0;
+    return _state->state_command.compare_exchange_strong(empty, int(load ? -slot : slot));
+}
+
+- (void)resetControlBindingsToDefaults {
+    [self initializeCore];
+    [self cancelGamepadInputCapture];
+    ClearControlBindingsDefaults();
+    LoadControlBindingsFromDefaults(*_state);
+    [self applyInputProfileLocked];
+}
+
+- (NSArray<NSString*>*)availableAudioInputDevices {
+    const auto& input = AudioCore::GetInputDetails(AudioCore::InputType::Auto);
+    NSMutableOrderedSet<NSString*>* names = [NSMutableOrderedSet orderedSet];
+    if (input.real && input.list_devices) {
+        for (const auto& device : input.list_devices()) {
+            NSString* name = [NSString stringWithUTF8String:device.c_str()];
+            if (name.length && ![name isEqualToString:@"Auto"]) [names addObject:name];
+        }
+    }
+    return names.array;
+}
+
+- (NSArray<NSString*>*)availableAudioOutputDevices {
+    const uint32_t backend = _state->audio_output_backend.load(std::memory_order_acquire);
+    AudioCore::SinkType sink_type = AudioCore::SinkType::Auto;
+#ifdef HAVE_CUBEB
+    if (backend == 1) {
+        sink_type = AudioCore::SinkType::Cubeb;
+    }
+#endif
+    const auto devices = AudioCore::GetSinkDetails(sink_type).list_devices();
+    NSMutableArray<NSString*>* result = [[NSMutableArray alloc] initWithCapacity:devices.size()];
+    for (const auto& dev : devices) {
+        if (dev.empty()) {
+            continue;
+        }
+        NSString* ns_dev = [NSString stringWithUTF8String:dev.c_str()];
+        if (ns_dev && ![result containsObject:ns_dev]) {
+            [result addObject:ns_dev];
+        }
+    }
+    return [result copy];
+}
+
+- (NSString*)activeAudioBackendDisplayName {
+    const uint32_t backend = _state->audio_output_backend.load(std::memory_order_acquire);
+    AudioCore::SinkType sink_type = AudioCore::SinkType::Auto;
+#ifdef HAVE_CUBEB
+    if (backend == 1) {
+        sink_type = AudioCore::SinkType::Cubeb;
+    }
+#endif
+    const std::string_view name = AudioCore::GetSinkDetails(sink_type).name;
+    return [NSString stringWithUTF8String:std::string(name).c_str()] ?: @"Auto";
+}
+
+- (NSString*)activeAudioDeviceSummary {
+#ifdef HAVE_COREAUDIO
+    const std::string configured = Settings::values.output_device.GetValue();
+    const auto [name, rate] = AudioCore::GetCoreAudioDeviceInfo(configured);
+    if (!name.empty()) {
+        if (rate > 0.0) {
+            return [NSString stringWithFormat:@"%s · %.1f kHz", name.c_str(), rate / 1000.0];
+        }
+        return [NSString stringWithUTF8String:name.c_str()] ?: @"Auto";
+    }
+#endif
+    return @"Auto";
+}
+
+- (FujiSettingsSnapshot*)currentSettingsSnapshot {
+    [self initializeCore];
+    std::lock_guard lock{_state->settings_mutex};
+    if (_state->global_snapshot) {
+        return [_state->global_snapshot copy];
+    }
+    return BuildSnapshotFromCoreState(*_state);
+}
+
+- (void)applySettingsSnapshot:(FujiSettingsSnapshot*)snapshot {
+    [self applySettingsSnapshot:snapshot persist:YES];
+}
+
+- (FujiSettingsSnapshot*)defaultSmokeSettings {
+    return MakeDefaultSnapshot();
+}
+
+- (void)applySettingsSnapshot:(FujiSettingsSnapshot*)snapshot persist:(BOOL)persist {
+    if (!snapshot) {
+        return;
+    }
+    [self initializeCore];
+
+    auto& system = Core::System::GetInstance();
+    const bool is_running =
+        _state->emulation_busy.load(std::memory_order_acquire) || system.IsPoweredOn();
+    const bool allow_api_change = !is_running;
+
+    const bool old_prefer_gamepad = _state->prefer_gamepad.load(std::memory_order_acquire);
+    const bool new_prefer_gamepad = snapshot.preferGamepadInput ? true : false;
+    const bool old_motion = _state->enable_controller_motion.load(std::memory_order_acquire);
+    const bool new_motion = snapshot.enableControllerMotion ? true : false;
+    const bool old_touchpad = _state->enable_dualsense_touchpad.load(std::memory_order_acquire);
+    const bool new_touchpad = snapshot.enableDualSenseTouchpad ? true : false;
+    const bool input_changed = (old_prefer_gamepad != new_prefer_gamepad) ||
+                               (old_motion != new_motion) || (old_touchpad != new_touchpad);
+
+    bool use_custom_textures = false;
+    FujiSettingsSnapshot* effective_snapshot = nil;
+    {
+        std::lock_guard lock{_state->settings_mutex};
+        if (!_state->global_snapshot) {
+            _state->global_snapshot = LoadSnapshotFromDefaults();
+        }
+        const uint32_t preserved_api = _state->global_snapshot.graphicsAPI;
+        const NSInteger preserved_init_clock = _state->global_snapshot.initClock;
+        const uint64_t preserved_init_time = _state->global_snapshot.initTime;
+        const int64_t preserved_init_time_offset = _state->global_snapshot.initTimeOffset;
+        _state->global_snapshot = [snapshot copy];
+        if (!allow_api_change) {
+            _state->global_snapshot.graphicsAPI = preserved_api;
+            _state->global_snapshot.initClock = preserved_init_clock;
+            _state->global_snapshot.initTime = preserved_init_time;
+            _state->global_snapshot.initTimeOffset = preserved_init_time_offset;
+        }
+        if (persist) PersistSnapshotToDefaults(_state->global_snapshot, allow_api_change);
+
+        if (is_running && _state->active_game_overrides != nil) {
+            effective_snapshot = ResolveEffectiveSnapshot(
+                _state->global_snapshot, _state->active_game_overrides, use_custom_textures);
+        } else {
+            effective_snapshot = [_state->global_snapshot copy];
+            use_custom_textures = false;
+        }
+    }
+
+    const uint32_t new_api = SanitizeGraphicsAPI(effective_snapshot.graphicsAPI);
+    const uint32_t old_api = SnapshotFromGraphicsAPI(Settings::values.graphics_api.GetValue(true));
+    const uint32_t new_res = SanitizeResolutionFactor(effective_snapshot.resolutionFactor);
+    const bool new_metalfx = effective_snapshot.enableMetalFXUpscaling ? true : false;
+    const bool new_metalfx_fi = effective_snapshot.enableMetalFXFrameInterpolation ? true : false;
+    const uint32_t new_af = SanitizeAnisotropicFiltering(effective_snapshot.anisotropicFiltering);
+    const bool new_metal_async = effective_snapshot.metalAsyncShaderCompilation ? true : false;
+    const bool new_vulkan_async = effective_snapshot.vulkanAsyncShaderCompilation ? true : false;
+    const bool new_disk_cache = effective_snapshot.useDiskShaderCache ? true : false;
+    const bool new_vsync = effective_snapshot.useVSync ? true : false;
+    const uint32_t new_layout = SanitizeLayoutOption(effective_snapshot.layoutOption);
+    const bool new_swap = effective_snapshot.swapScreen ? true : false;
+    const bool new_stretch = effective_snapshot.enableAudioStretching ? true : false;
+    const uint32_t new_audio_backend = effective_snapshot.audioOutputBackend == 1 ? 1u : 0u;
+    AudioCore::SinkType new_sink_type = AudioCore::SinkType::Auto;
+#ifdef HAVE_CUBEB
+    if (new_audio_backend == 1) {
+        new_sink_type = AudioCore::SinkType::Cubeb;
+    }
+#endif
+    const std::string new_audio_device =
+        effective_snapshot.audioOutputDevice.length > 0
+            ? std::string([effective_snapshot.audioOutputDevice UTF8String])
+            : std::string("Auto");
+    const bool audio_sink_changed =
+        Settings::values.output_type.GetValue() != new_sink_type ||
+        Settings::values.output_device.GetValue() != new_audio_device;
+    const bool new_n3ds = effective_snapshot.isNew3DS ? true : false;
+    const int32_t new_region = SanitizeRegionValue(effective_snapshot.regionValue);
+    const NSInteger new_init_clock = SanitizeInitClock(effective_snapshot.initClock);
+    const NSInteger old_init_clock =
+        Settings::values.init_clock.GetValue() == Settings::InitClock::FixedTime ? 1 : 0;
+    const uint64_t new_init_time = effective_snapshot.initTime;
+    const int64_t new_init_time_offset = SanitizeInitTimeOffset(effective_snapshot.initTimeOffset);
+
+    const bool layout_changed =
+        static_cast<uint32_t>(Settings::values.layout_option.GetValue(true)) != new_layout ||
+        Settings::values.swap_screen.GetValue(true) != new_swap;
+
+    const bool discrete_settings_changed =
+        (allow_api_change &&
+         (old_api != new_api || old_init_clock != new_init_clock ||
+          Settings::values.init_time.GetValue() != new_init_time ||
+          Settings::values.init_time_offset.GetValue() != new_init_time_offset)) ||
+        Settings::values.resolution_factor.GetValue(true) != new_res ||
+        Settings::values.enable_metalfx_upscaling.GetValue(true) != new_metalfx ||
+        Settings::values.enable_metalfx_frame_interpolation.GetValue(true) != new_metalfx_fi ||
+        static_cast<uint32_t>(Settings::values.metal_anisotropic_filtering.GetValue(true)) !=
+            new_af ||
+        Settings::values.metal_async_shader_compilation.GetValue(true) != new_metal_async ||
+        Settings::values.async_shader_compilation.GetValue(true) != new_vulkan_async ||
+        Settings::values.use_disk_shader_cache.GetValue(true) != new_disk_cache ||
+        Settings::values.use_vsync.GetValue(true) != new_vsync ||
+        layout_changed ||
+        Settings::values.enable_audio_stretching.GetValue(true) != new_stretch ||
+        audio_sink_changed ||
+        Settings::values.is_new_3ds.GetValue(true) != new_n3ds ||
+        Settings::values.region_value.GetValue(true) != new_region;
+
+    ApplySnapshotValuesToCore(effective_snapshot, *_state, allow_api_change, use_custom_textures);
+
+    if (input_changed) {
+        [self applyInputProfileLocked];
+    }
+
+    if (discrete_settings_changed) {
+        if (system.IsPoweredOn()) {
+            system.ApplySettings();
+            if (layout_changed) {
+                std::lock_guard lock{_state->emu_window_mutex};
+                if (_state->emu_window) {
+                    _state->emu_window->RefreshLayout();
+                }
+            }
+        }
+        Settings::LogSettings();
+    }
+}
+
+- (FujiSettingsSnapshot*)resetSettingsToDefaults {
+    FujiSettingsSnapshot* defaults = MakeDefaultSnapshot();
+    const bool is_running = _state->emulation_busy.load(std::memory_order_acquire) ||
+                            Core::System::GetInstance().IsPoweredOn();
+    if (is_running) {
+        std::lock_guard lock{_state->settings_mutex};
+        if (_state->global_snapshot) {
+            defaults.graphicsAPI = _state->global_snapshot.graphicsAPI;
+            defaults.initClock = _state->global_snapshot.initClock;
+            defaults.initTime = _state->global_snapshot.initTime;
+            defaults.initTimeOffset = _state->global_snapshot.initTimeOffset;
+        }
+    }
+    [self applySettingsSnapshot:defaults];
+    return [self currentSettingsSnapshot];
+}
+
+- (NSArray<FujiCountryEntry*>*)availableCountries {
+    NSMutableArray<FujiCountryEntry*>* countries = [NSMutableArray array];
+    for (size_t i = 0; i < kCountryNames.size(); ++i) {
+        const char* raw_name = kCountryNames[i];
+        if (!raw_name || raw_name[0] == '\0') {
+            continue;
+        }
+        NSString* name = [NSString stringWithUTF8String:raw_name];
+        if (name && name.length > 0) {
+            [countries addObject:[[FujiCountryEntry alloc] initWithCode:static_cast<uint8_t>(i)
+                                                            englishName:name]];
+        }
+    }
+    [countries sortUsingComparator:^NSComparisonResult(FujiCountryEntry* a, FujiCountryEntry* b) {
+        return [a.englishName caseInsensitiveCompare:b.englishName];
+    }];
+    return [countries copy];
+}
+
+- (BOOL)isCountryCode:(NSInteger)countryCode validForRegion:(NSInteger)regionValue {
+    if (regionValue < 0) {
+        return YES;
+    }
+    if (!IsValidCountryCode(countryCode) || regionValue > 6) {
+        return NO;
+    }
+    return Service::CFG::Module::IsValidRegionCountry(static_cast<u32>(regionValue),
+                                                      static_cast<u8>(countryCode))
+               ? YES
+               : NO;
+}
+
+- (FujiSystemProfile*)currentSystemProfile {
+    [self initializeCore];
+
+    std::lock_guard lock{_state->settings_mutex};
+    auto& system = Core::System::GetInstance();
+    const bool is_running =
+        _state->emulation_busy.load(std::memory_order_acquire) || system.IsPoweredOn();
+    if (is_running) {
+        if (_state->cached_system_profile) {
+            return [_state->cached_system_profile copy];
+        }
+        return [[FujiSystemProfile alloc] init];
+    }
+
+    auto cfg = Service::CFG::GetModule(system);
+    FujiSystemProfile* profile = [[FujiSystemProfile alloc] init];
+
+    const std::string username_utf8 = Common::UTF16ToUTF8(cfg->GetUsername());
+    profile.username =
+        username_utf8.empty() ? @"AZAHAR" : ToNSStringOrEmpty(username_utf8);
+
+    const auto [raw_month, raw_day] = cfg->GetBirthday();
+    const NSInteger month = std::clamp<NSInteger>(static_cast<NSInteger>(raw_month), 1, 12);
+    const NSInteger max_day = static_cast<NSInteger>(kDaysInMonth[static_cast<size_t>(month - 1)]);
+    const NSInteger day = std::clamp<NSInteger>(static_cast<NSInteger>(raw_day), 1, max_day);
+    profile.birthMonth = month;
+    profile.birthDay = day;
+
+    profile.systemLanguage =
+        std::clamp<NSInteger>(static_cast<NSInteger>(cfg->GetSystemLanguage()), 0, 11);
+
+    const NSInteger raw_country = static_cast<NSInteger>(cfg->GetCountryCode());
+    profile.countryCode = IsValidCountryCode(raw_country) ? raw_country : 49;
+
+    profile.soundOutputMode =
+        std::clamp<NSInteger>(static_cast<NSInteger>(cfg->GetSoundOutputMode()), 0, 2);
+
+    profile.playCoins =
+        std::clamp<NSInteger>(static_cast<NSInteger>(Service::PTM::Module::GetPlayCoins()), 0, 300);
+
+    _state->cached_system_profile = [profile copy];
+    return profile;
+}
+
+- (BOOL)applySystemProfile:(FujiSystemProfile*)profile error:(NSError* _Nullable* _Nullable)error {
+    if (!profile) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"io.github.azahar-fuji.core"
+                                         code:1
+                                     userInfo:@{
+                                         NSLocalizedDescriptionKey : @"Missing system profile."
+                                     }];
+        }
+        return NO;
+    }
+
+    [self initializeCore];
+
+    std::lock_guard lock{_state->settings_mutex};
+    auto& system = Core::System::GetInstance();
+    const bool is_running =
+        _state->emulation_busy.load(std::memory_order_acquire) || system.IsPoweredOn();
+    if (is_running) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"io.github.azahar-fuji.core"
+                                         code:2
+                                     userInfo:@{
+                                         NSLocalizedDescriptionKey :
+                                             @"System profile cannot be modified while a game is running."
+                                     }];
+        }
+        return NO;
+    }
+
+    auto cfg = Service::CFG::GetModule(system);
+
+    const std::u16string new_username = ClampAndSanitizeUsernameUTF16(profile.username);
+    const u8 new_month =
+        static_cast<u8>(std::clamp<NSInteger>(profile.birthMonth, 1, 12));
+    const u8 max_day = kDaysInMonth[new_month - 1];
+    const u8 new_day =
+        static_cast<u8>(std::clamp<NSInteger>(profile.birthDay, 1, static_cast<NSInteger>(max_day)));
+    const auto new_language =
+        static_cast<Service::CFG::SystemLanguage>(std::clamp<NSInteger>(profile.systemLanguage, 0, 11));
+    const auto new_sound_mode =
+        static_cast<Service::CFG::SoundOutputMode>(std::clamp<NSInteger>(profile.soundOutputMode, 0, 2));
+
+    const u8 existing_country = cfg->GetCountryCode();
+    u8 new_country = IsValidCountryCode(existing_country) ? existing_country : 49;
+    if (IsValidCountryCode(profile.countryCode)) {
+        new_country = static_cast<u8>(profile.countryCode);
+    }
+
+    const u16 new_play_coins =
+        static_cast<u16>(std::clamp<NSInteger>(profile.playCoins, 0, 300));
+
+    bool cfg_modified = false;
+    if (cfg->GetUsername() != new_username) {
+        cfg->SetUsername(new_username);
+        cfg_modified = true;
+    }
+    const auto [old_month, old_day] = cfg->GetBirthday();
+    if (old_month != new_month || old_day != new_day) {
+        cfg->SetBirthday(new_month, new_day);
+        cfg_modified = true;
+    }
+    if (cfg->GetSystemLanguage() != new_language) {
+        cfg->SetSystemLanguage(new_language);
+        cfg_modified = true;
+    }
+    if (cfg->GetCountryCode() != new_country) {
+        cfg->SetCountryCode(new_country);
+        cfg_modified = true;
+    }
+    if (cfg->GetSoundOutputMode() != new_sound_mode) {
+        cfg->SetSoundOutputMode(new_sound_mode);
+        cfg_modified = true;
+    }
+
+    if (cfg_modified) {
+        const Result save_res = cfg->UpdateConfigNANDSavegame();
+        if (save_res.IsError()) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"io.github.azahar-fuji.core"
+                                             code:static_cast<NSInteger>(save_res.raw)
+                                         userInfo:@{
+                                             NSLocalizedDescriptionKey :
+                                                 @"Failed to write 3DS NAND config savegame."
+                                         }];
+            }
+            return NO;
+        }
+    }
+
+    if (Service::PTM::Module::GetPlayCoins() != new_play_coins) {
+        Service::PTM::Module::SetPlayCoins(new_play_coins);
+    }
+
+    FujiSystemProfile* applied = [[FujiSystemProfile alloc] init];
+    applied.username = ToNSStringOrEmpty(Common::UTF16ToUTF8(new_username));
+    applied.birthMonth = static_cast<NSInteger>(new_month);
+    applied.birthDay = static_cast<NSInteger>(new_day);
+    applied.systemLanguage = static_cast<NSInteger>(new_language);
+    applied.countryCode = static_cast<NSInteger>(new_country);
+    applied.soundOutputMode = static_cast<NSInteger>(new_sound_mode);
+    applied.playCoins = static_cast<NSInteger>(new_play_coins);
+    _state->cached_system_profile = applied;
+
+    return YES;
+}
+
+- (nullable NSString*)defaultUserDirectoryPath {
+    [self initializeCore];
+    const std::string path = FileUtil::GetUserPath(FileUtil::UserPath::UserDir);
+    return path.empty() ? nil : [NSString stringWithUTF8String:path.c_str()];
+}
+
+- (FujiGamePathsInfo*)pathsInfoForTitleID:(uint64_t)titleID extdataID:(uint64_t)extdataID {
+    [self initializeCore];
+
+    const std::string sdmc_dir = FileUtil::GetUserPath(FileUtil::UserPath::SDMCDir);
+    const std::string load_dir = FileUtil::GetUserPath(FileUtil::UserPath::LoadDir);
+
+    const std::string save_path =
+        titleID != 0 ? FileSys::ArchiveSource_SDSaveData::GetSaveDataPathFor(sdmc_dir, titleID)
+                     : std::string{};
+    const bool save_exists = DirectoryExistsAtPath(save_path);
+
+    const std::string extdata_path =
+        extdataID != 0 ? FileSys::GetExtDataPathFromId(sdmc_dir, extdataID) : std::string{};
+    const bool extdata_exists = DirectoryExistsAtPath(extdata_path);
+
+    const std::string mods_path =
+        titleID != 0 ? fmt::format("{}mods/{:016X}/", load_dir, ComputeModID(titleID))
+                     : std::string{};
+    const bool mods_exists = DirectoryExistsAtPath(mods_path);
+
+    const std::string textures_path =
+        titleID != 0 ? fmt::format("{}textures/{:016X}/", load_dir, titleID) : std::string{};
+    const bool textures_exists = DirectoryExistsAtPath(textures_path);
+
+    std::filesystem::path cache_dir;
+    const std::vector<std::filesystem::path> cache_files =
+        CollectMetalShaderCacheFiles(titleID, cache_dir);
+    uint64_t cache_bytes = 0;
+    for (const auto& f : cache_files) {
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(f, ec);
+        if (!ec) {
+            cache_bytes += static_cast<uint64_t>(sz);
+        }
+    }
+
+    return [[FujiGamePathsInfo alloc]
+        initWithSaveDataPath:ToNSStringOrEmpty(save_path)
+              saveDataExists:save_exists ? YES : NO
+                 extdataPath:ToNSStringOrEmpty(extdata_path)
+               extdataExists:extdata_exists ? YES : NO
+                    modsPath:ToNSStringOrEmpty(mods_path)
+                  modsExists:mods_exists ? YES : NO
+          customTexturesPath:ToNSStringOrEmpty(textures_path)
+        customTexturesExists:textures_exists ? YES : NO
+        shaderCacheDirectory:ToNSStringOrEmpty(cache_dir.string())
+            shaderCacheBytes:cache_bytes
+        shaderCacheFileCount:static_cast<NSUInteger>(cache_files.size())];
+}
+
+- (BOOL)ensureAndRevealDirectoryAtPath:(NSString*)path createIfMissing:(BOOL)createIfMissing {
+    if (!path || path.length == 0) {
+        return NO;
+    }
+    NSFileManager* fm = [NSFileManager defaultManager];
+    if (createIfMissing) {
+        NSError* dir_error = nil;
+        if (![fm createDirectoryAtPath:path
+                withIntermediateDirectories:YES
+                                 attributes:nil
+                                      error:&dir_error]) {
+            return NO;
+        }
+    }
+    BOOL is_dir = NO;
+    if (![fm fileExistsAtPath:path isDirectory:&is_dir] || !is_dir) {
+        return NO;
+    }
+    if ([[NSWorkspace sharedWorkspace] selectFile:nil inFileViewerRootedAtPath:path]) {
+        return YES;
+    }
+    return [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:path isDirectory:YES]];
+}
+
+- (NSUInteger)clearMetalShaderCacheForTitleID:(uint64_t)titleID {
+    [self initializeCore];
+    if (titleID == 0) {
+        return 0;
+    }
+    if (_state->emulation_busy.load(std::memory_order_acquire) &&
+        _state->active_game_title_id.load(std::memory_order_acquire) == titleID) {
+        return 0;
+    }
+
+    std::filesystem::path cache_dir;
+    const std::vector<std::filesystem::path> files =
+        CollectMetalShaderCacheFiles(titleID, cache_dir);
+    NSUInteger deleted_count = 0;
+    for (const auto& f : files) {
+        std::error_code ec;
+        if (std::filesystem::remove(f, ec) && !ec) {
+            ++deleted_count;
+        }
+    }
+    return deleted_count;
+}
+
+- (FujiPerGameOverrides*)perGameOverridesForTitleID:(uint64_t)titleID {
+    [self initializeCore];
+    return LoadPerGameOverridesFromDefaults(titleID);
+}
+
+- (void)savePerGameOverrides:(FujiPerGameOverrides*)overrides forTitleID:(uint64_t)titleID {
+    [self initializeCore];
+    if (titleID == 0) {
+        return;
+    }
+    SavePerGameOverridesToDefaults(overrides, titleID);
+
+    auto& system = Core::System::GetInstance();
+    const bool is_running =
+        _state->emulation_busy.load(std::memory_order_acquire) || system.IsPoweredOn();
+    if (!is_running) {
+        return;
+    }
+
+    bool applies_to_active_game = false;
+    bool use_custom_textures = false;
+    FujiSettingsSnapshot* effective_snapshot = nil;
+    {
+        std::lock_guard lock{_state->settings_mutex};
+        if (_state->active_game_title_id.load(std::memory_order_acquire) == titleID) {
+            applies_to_active_game = true;
+            FujiPerGameOverrides* sanitized = SanitizeOverrides(overrides);
+            _state->active_game_overrides = sanitized.hasAnyOverride ? sanitized : nil;
+            if (!_state->global_snapshot) {
+                _state->global_snapshot = LoadSnapshotFromDefaults();
+            }
+            effective_snapshot = ResolveEffectiveSnapshot(
+                _state->global_snapshot, _state->active_game_overrides, use_custom_textures);
+        }
+    }
+    if (!applies_to_active_game || !effective_snapshot) {
+        return;
+    }
+
+    ApplyScreenGeometry(CurrentProfile(*_state));
+    ApplySnapshotValuesToCore(effective_snapshot, *_state, false, use_custom_textures);
+    if (system.IsPoweredOn()) {
+        system.ApplySettings();
+        std::lock_guard lock{_state->emu_window_mutex};
+        if (_state->emu_window) _state->emu_window->RefreshLayout();
+    }
+    Settings::LogSettings();
+}
+
+- (void)resetPerGameOverridesForTitleID:(uint64_t)titleID {
+    [self savePerGameOverrides:[[FujiPerGameOverrides alloc] init] forTitleID:titleID];
+}
+
+- (BOOL)hasPerGameOverridesForTitleID:(uint64_t)titleID {
+    if (titleID == 0) {
+        return NO;
+    }
+    return LoadPerGameOverridesFromDefaults(titleID).hasAnyOverride;
+}
+
+- (void)setSoftwareKeyboardRequestHandler:(void (^)(FujiKeyboardRequest*))handler {
+    if (_state->applet_coordinator) {
+        _state->applet_coordinator->SetSoftwareKeyboardHandler(handler);
+    }
+}
+
+- (void (^_Nullable)(FujiKeyboardRequest*))softwareKeyboardRequestHandler {
+    if (_state->applet_coordinator) {
+        return _state->applet_coordinator->SoftwareKeyboardHandler();
+    }
+    return nil;
+}
+
+- (void)setSoftwareKeyboardErrorHandler:(void (^)(FujiKeyboardErrorRequest*))handler {
+    if (_state->applet_coordinator) {
+        _state->applet_coordinator->SetSoftwareKeyboardErrorHandler(handler);
+    }
+}
+
+- (void (^_Nullable)(FujiKeyboardErrorRequest*))softwareKeyboardErrorHandler {
+    if (_state->applet_coordinator) {
+        return _state->applet_coordinator->SoftwareKeyboardErrorHandler();
+    }
+    return nil;
+}
+
+- (void)setMiiSelectorRequestHandler:(void (^)(FujiMiiSelectorRequest*))handler {
+    if (_state->applet_coordinator) {
+        _state->applet_coordinator->SetMiiSelectorHandler(handler);
+    }
+}
+
+- (void (^_Nullable)(FujiMiiSelectorRequest*))miiSelectorRequestHandler {
+    if (_state->applet_coordinator) {
+        return _state->applet_coordinator->MiiSelectorHandler();
+    }
+    return nil;
+}
+
+- (FujiKeyboardValidationError)validateSoftwareKeyboardInputCode:(NSString*)text
+                                                       requestId:(uint64_t)requestId {
+    if (!_state->applet_coordinator) {
+        return FujiKeyboardValidationErrorNone;
+    }
+    const char* utf8 = text ? [text UTF8String] : "";
+    const std::string_view sv = utf8 ? std::string_view(utf8) : std::string_view{};
+    return _state->applet_coordinator->ValidateSoftwareKeyboardInputCode(sv, requestId);
+}
+
+- (void)submitSoftwareKeyboardRequestId:(uint64_t)requestId
+                                   text:(NSString*)text
+                                 button:(uint8_t)button {
+    if (!_state->applet_coordinator) {
+        return;
+    }
+    const char* utf8 = text ? [text UTF8String] : "";
+    std::string text_str = utf8 ? std::string(utf8) : std::string{};
+    _state->applet_coordinator->SubmitSoftwareKeyboard(requestId, std::move(text_str), button);
+}
+
+- (void)dismissSoftwareKeyboardErrorRequestId:(uint64_t)requestId {
+    if (_state->applet_coordinator) {
+        _state->applet_coordinator->DismissSoftwareKeyboardError(requestId);
+    }
+}
+
+- (void)submitMiiSelectorRequestId:(uint64_t)requestId
+                         cancelled:(BOOL)cancelled
+                     selectedIndex:(NSInteger)selectedIndex {
+    if (_state->applet_coordinator) {
+        _state->applet_coordinator->SubmitMiiSelector(
+            requestId, cancelled ? true : false, static_cast<int32_t>(selectedIndex));
+    }
+}
+
+@end

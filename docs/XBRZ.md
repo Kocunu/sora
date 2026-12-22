@@ -1,0 +1,9 @@
+# Integer xBRZ for Metal
+
+SORA's `src/video_core/host_shaders/sora_xbrz.metal` adapts [Zenju's xBRZ implementation](https://github.com/atheros/xbrzscale/blob/a2d8dce723e8fab548bf8460b46eeebfc64abca6/xbrz/xbrz.cpp) and [default parameters](https://github.com/atheros/xbrzscale/blob/a2d8dce723e8fab548bf8460b46eeebfc64abca6/xbrz/xbrz_config.h) from the xbrzscale mirror. Copyright (C) Zenju (zenju AT gmx DOT de). The shader is licensed under [GNU GPL version 3](../LICENSE). The optional linking exception in the reference is not extended to this adaptation.
+
+The existing Fuji `metal_filter.metal` shader uses continuous free-scale edge coverage. The new fragment function applies discrete masks from Scaler2x through Scaler6x. It computes the four corner decisions for each output fragment and uses the reference rotation order. Each mask stores four coverage coefficients in units of 1/600. Transposing the shallow mask gives the steep mask at every factor. The [libretro GLSL family](https://github.com/libretro/glsl-shaders/tree/69d34290a8bb300764b7fcf4171c820874c6e09a/xbrz/shaders) provided comparison material. No GLSL source or Hyllian vertex code was imported.
+
+Compile after `metal_filter.metal` for its vertex interface. Bind one source mip at texture 0 and `FilterUniforms.scale` at fragment buffer 0. Render to the corresponding integer multiple of the source size using normalized coordinates. The shader clamps reads at image borders and blends by alpha. Floating-point color calculations, edge clamping and output quantization can differ from the CPU implementation. This is pixel-art filtering and does not increase emulated geometry resolution.
+
+The combined Metal source compiled and linked offline. Mask generation checked that steep and shallow coverage transpose exactly. Runtime captures covered factors 2–6. Individual shader costs remain unmeasured.

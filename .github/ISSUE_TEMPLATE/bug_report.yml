@@ -1,0 +1,28 @@
+name: Bug report
+description: Report a problem with SORA on macOS
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Please remove names, personal paths and device identifiers. Do not upload games, saves, keys or firmware.
+  - type: input
+    attributes:
+      label: SORA version, macOS version and Apple chip
+      placeholder: "SORA 0.5.1, macOS 26, M3 Pro"
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: What happened and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: How can we reproduce it?
+      description: Include the renderer and any relevant settings.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Relevant log excerpt
+      description: Optional. Check for private information before sharing.
