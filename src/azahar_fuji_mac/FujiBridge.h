@@ -10,6 +10,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// DualSense Edge. Bits 0-1 held, 2-3 latched presses, bit 8 full report received.
+FOUNDATION_EXPORT NSInteger SoraReadEdgePaddles(BOOL consume);
+
 /// Posted on the main queue when emulation terminates on its own (guest shutdown or runtime error).
 /// `userInfo[@"error"]` contains an `NSString *` description if terminated due to an error.
 FOUNDATION_EXPORT NSNotificationName const FujiEmulationDidStopNotification;

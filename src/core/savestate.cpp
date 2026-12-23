@@ -178,6 +178,8 @@ static bool ValidateSaveState(const CSTHeader& header, SaveStateInfo& info, u64 
     bool compatible = revision == Common::g_scm_rev;
 #ifdef SORA_NATIVE
     compatible |= revision == "56d988ee0a4dc2fc2597ead299b2c6188e4cf03e";
+    compatible |= revision == "29e40c20d9b817c76bc7645bbc4bdb243ec0a729"; // 0.5.1 release
+    compatible |= revision == "4fe02988263132ae7b696fde86613b03ca55f843"; // 0.5.1 public tag
     compatible |= revision == "399136e3d9638ac42634bd5f2e281d61427e4b84"; // 0.5.0
     compatible |= revision == "dbd2b0149c9b970120fd9e8cc3648026c5bc358d"; // 0.5.0 alpha 1
     compatible |= revision == "1c65c268bc1319a0e5103cc215ff3af6c13cc4ce"; // 0.4.1 RC1

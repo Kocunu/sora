@@ -998,22 +998,47 @@ struct ControllerSettingsView: View {
 }
 
 enum StickAction: String, CaseIterable {
-    case off, pause, speed, screenshot, fullscreen, save, load, swap
+    case off, pause, speed, speedHold, screenshot, fullscreen, save, load, swap
 
-    static func saved(_ button: String) -> Self {
-        Self(rawValue: UserDefaults.standard.string(forKey: "sora.input." + button) ?? "") ?? .off
+    static func saved(_ button: String, fallback: Self = .off) -> Self {
+        Self(rawValue: UserDefaults.standard.string(forKey: "sora.input." + button) ?? "") ?? fallback
     }
 
     func title(_ german: Bool) -> String {
         switch self {
         case .off: return german ? "Aus" : "Off"
         case .pause: return german ? "Pause / Fortsetzen" : "Pause / Resume"
-        case .speed: return german ? "Vorspulen" : "Fast-forward"
+        case .speed: return german ? "Schnellvorlauf umschalten" : "Toggle fast-forward"
+        case .speedHold: return german ? "Schnellvorlauf halten" : "Hold fast-forward"
         case .screenshot: return german ? "Bildschirmfoto" : "Screenshot"
         case .swap: return german ? "Bildschirme tauschen" : "Swap screens"
         case .fullscreen: return german ? "Vollbild" : "Fullscreen"
         case .save: return german ? "Schnellspeichern" : "Quick Save"
         case .load: return german ? "Schnellladen" : "Quick Load"
+        }
+    }
+}
+
+private struct EdgeStatus: View {
+    let de: Bool
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.08)) { _ in
+            let bits = SoraReadEdgePaddles(false)
+            HStack(spacing: 12) {
+                if bits & 256 == 0 {
+                    Label(de ? "Noch kein Paddle-Signal. Bei Bedarf USB verwenden." :
+                          "Waiting for paddle input reports. Try USB if needed.", systemImage: "gamecontroller")
+                } else {
+                    Text(de ? "Eingabetest" : "Input test")
+                    ForEach(0..<2, id: \.self) { i in
+                        let down = bits & (1 << i) != 0
+                        Label(i == 0 ? (de ? "Links" : "Left") : (de ? "Rechts" : "Right"),
+                              systemImage: down ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(down ? Color.accentColor : Color.secondary)
+                            .accessibilityValue(down ? (de ? "Gedrückt" : "Pressed") : (de ? "Frei" : "Released"))
+                    }
+                }
+            }.font(.callout).foregroundStyle(.secondary)
         }
     }
 }
@@ -1025,6 +1050,8 @@ private struct SoraControlProfiles: View {
     @AppStorage("sora.input.profiles.v1") private var data = Data()
     @AppStorage(SpeedBinding.toggleKey) private var toggleCode = 48
     @AppStorage(SpeedBinding.holdKey) private var holdCode = 49
+    @AppStorage("sora.input.edgeLeft") private var edgeLeft = StickAction.speedHold
+    @AppStorage("sora.input.edgeRight") private var edgeRight = StickAction.speed
     @AppStorage("sora.input.L3") private var left = StickAction.off
     @AppStorage("sora.input.R3") private var right = StickAction.off
     @AppStorage("sora.input.deadzone") private var deadzone = 10.0
@@ -1145,6 +1172,29 @@ private struct SoraControlProfiles: View {
             }
         }
         if page == 1 {
+            Section {
+                shortcut(de ? "Linkes Paddle" : "Left paddle", $edgeLeft)
+                shortcut(de ? "Rechtes Paddle" : "Right paddle", $edgeRight)
+                EdgeStatus(de: de)
+                HStack {
+                    Button(de ? "Tauschen" : "Swap") {
+                        let old = edgeLeft
+                        edgeLeft = edgeRight
+                        edgeRight = old
+                    }
+                    Button(l10n.strings.reset) { edgeLeft = .speedHold; edgeRight = .speed }
+                }
+                if !store.preferGamepadInput {
+                    Text(de ? "Aktiviere unter Belegung den Controller, um die Kürzel zu verwenden." :
+                         "Enable gamepad input under Mapping to use these shortcuts.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } header: {
+                Text(de ? "DualSense Edge · Rücktasten" : "DualSense Edge · Back paddles")
+            } footer: {
+                Text(de ? "Gilt für alle Spiele. Wenn zusätzlich eine Spieltaste auslöst, entferne die Doppelbelegung im Edge-Profil." :
+                     "Applies to all games. If a game button also fires, unbind it in your Edge profile.")
+            }
             Section(de ? "Schnellvorlauf · Tastatur" : "Fast-forward · Keyboard") {
                 speedPicker(de ? "Umschalten" : "Toggle", $toggleCode, other: holdCode)
                 speedPicker(de ? "Halten" : "Hold", $holdCode, other: toggleCode)

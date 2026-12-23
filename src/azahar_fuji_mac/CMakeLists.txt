@@ -22,6 +22,7 @@ endforeach()
 
 set(FUJI_BRIDGE_MM_SRCS
     SoraTools.mm
+    SoraEdge.mm
     FujiApplets.mm
     FujiBridge.mm
     FujiEmuWindow.mm
@@ -161,10 +162,10 @@ set_target_properties(azahar_fuji_native PROPERTIES
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in"
     MACOSX_BUNDLE_BUNDLE_NAME "SORA"
     MACOSX_BUNDLE_GUI_IDENTIFIER "com.kocunu.sora"
-    MACOSX_BUNDLE_BUNDLE_VERSION "15"
-    MACOSX_BUNDLE_SHORT_VERSION_STRING "0.5.1"
-    MACOSX_BUNDLE_LONG_VERSION_STRING "0.5.1"
-    MACOSX_BUNDLE_INFO_STRING "SORA 0.5.1"
+    MACOSX_BUNDLE_BUNDLE_VERSION "16"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "0.5.2"
+    MACOSX_BUNDLE_LONG_VERSION_STRING "0.5.2"
+    MACOSX_BUNDLE_INFO_STRING "SORA 0.5.2"
     MACOSX_BUNDLE_COPYRIGHT "Copyright © Azahar Fuji / Azahar / Citra Contributors (GPLv3+)"
     MACOSX_BUNDLE_ICON_FILE "sora.icns"
     INTERPROCEDURAL_OPTIMIZATION OFF
@@ -202,6 +203,7 @@ target_link_libraries(azahar_fuji_native PRIVATE
     "-framework Metal"
     "-framework MetalKit"
     "-framework GameController"
+    "-framework IOKit"
     "-framework CoreHaptics"
 )
 

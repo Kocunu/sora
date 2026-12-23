@@ -34,7 +34,14 @@ enum SpeedBinding {
 struct SpeedKeys {
     private var toggled = false
     private var heldCode: UInt16?
-    var unlimited: Bool { toggled || heldCode != nil }
+    private var controllerHeld = false
+    var unlimited: Bool { toggled || heldCode != nil || controllerHeld }
+
+    mutating func setControllerHeld(_ held: Bool) -> Bool {
+        let old = unlimited
+        controllerHeld = held
+        return old != unlimited
+    }
 
     mutating func toggle() { toggled.toggle() }
 
@@ -68,6 +75,7 @@ final class FujiMetalNSView: NSView {
     private var keysDown = Set<UInt16>()
     private var touching = false
     private var polling: Timer?
+    private var edgeReady = false
     private var previousSticks: [ObjectIdentifier: Int] = [:]
     private var pollCount = 0
     private var connectedName: String?
@@ -95,12 +103,18 @@ final class FujiMetalNSView: NSView {
         if trackingMenu { releaseInputs() }
     }
 
-    // Poll Apple stick clicks without
-    // replacing any controller's handlers or coupling guest input to the UI rate.
+    // Controller holds are independent of Space and the persistent speed toggle.
+    private func controllerHold(_ held: Bool) {
+        if speed.setControllerHeld(held) {
+            FujiCoreController.shared().updateSpeedOverride(speed.unlimited)
+        }
+    }
     private func pollControllers() {
         let core = FujiCoreController.shared()
         core.setGuestInputEnabled(hasInputFocus)
         guard hasInputFocus, core.isRunning(), core.preferGamepadInput else {
+            edgeReady = false
+            controllerHold(false)
             previousSticks.removeAll()
             return
         }
@@ -115,27 +129,47 @@ final class FujiMetalNSView: NSView {
         }
         let left = StickAction.saved("L3")
         let right = StickAction.saved("R3")
-        guard left != .off || right != .off else { return }
+        let backLeft = StickAction.saved("edgeLeft", fallback: .speedHold)
+        let backRight = StickAction.saved("edgeRight", fallback: .speed)
+        let paused = core.isPaused()
+        var held = false
+        var action = StickAction.off
+        func sample(_ mask: Int, _ binding: StickAction, _ down: Int, _ pressed: Int) {
+            if binding == .speedHold {
+                held = held || (down & mask != 0 && !paused)
+            } else if pressed & mask != 0 && action == .off && (!paused || binding == .pause) {
+                action = binding
+            }
+        }
+        let edge = SoraReadEdgePaddles(true)
+        // Discard pending taps from sheets, inactive windows or a previous game.
+        let taps = edgeReady ? (edge >> 2) & 3 : 0
+        edgeReady = edge & 256 != 0
+        sample(1, backLeft, edge, taps)
+        sample(2, backRight, edge, taps)
         var states: [ObjectIdentifier: Int] = [:]
-        for controller in GCController.controllers() {
-            guard let pad = controller.extendedGamepad else { continue }
-            let id = ObjectIdentifier(controller)
-            let bits = (pad.leftThumbstickButton?.isPressed == true ? 1 : 0)
-                     | (pad.rightThumbstickButton?.isPressed == true ? 2 : 0)
-            states[id] = bits
-            guard let old = previousSticks[id] else { continue }
-            let pressed = bits & ~old
-            if pressed & 1 != 0 { perform(left) }
-            else if pressed & 2 != 0 { perform(right) }
+        if left != .off || right != .off {
+            for controller in GCController.controllers() {
+                guard let pad = controller.extendedGamepad else { continue }
+                let id = ObjectIdentifier(controller)
+                let bits = (pad.leftThumbstickButton?.isPressed == true ? 1 : 0)
+                         | (pad.rightThumbstickButton?.isPressed == true ? 2 : 0)
+                states[id] = bits
+                let pressed = bits & ~(previousSticks[id] ?? bits)
+                sample(1, left, bits, pressed)
+                sample(2, right, bits, pressed)
+            }
         }
         previousSticks = states
+        controllerHold(held)
+        perform(action)
     }
 
     func toggleFastForward() { perform(.speed) }
 
     private func perform(_ action: StickAction) {
         switch action {
-        case .off: break
+        case .off, .speedHold: break
         case .pause: session?.togglePause()
         case .speed:
             speed.toggle()
@@ -155,6 +189,8 @@ final class FujiMetalNSView: NSView {
     }
 
     func releaseSpace() {
+        edgeReady = false
+        controllerHold(false)
         if speed.release() {
             FujiCoreController.shared().updateSpeedOverride(speed.unlimited)
         }

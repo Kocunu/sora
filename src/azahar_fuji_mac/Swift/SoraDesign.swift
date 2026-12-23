@@ -73,6 +73,7 @@ struct SoraSearchBox: View {
         add(.audio,"mic","Mikrofon","Microphone","input recording Aufnahme")
         add(.audio,"","Lautstärke und Ton","Volume and sound","stretching stereo")
         add(.controls,"0","Controllerbelegung","Controller mapping","gamepad buttons tasten")
+        add(.controls,"1","DualSense Edge · Rücktasten","DualSense Edge · Back paddles","Paddles Schnellvorlauf Halten Umschalten speed fast-forward Sony PS5")
         add(.controls,"1","Tastenkürzel und Profile","Shortcuts and profiles","keyboard tastatur Tab Space")
         add(.controls,"2","Kalibrierung und Bewegung","Calibration and motion","rumble vibration sticks deadzone totzone stylus touchscreen")
         add(.screens,"","Anordnung und Vollbild","Layout and fullscreen","tauschen abstand rotation integer swap hybrid")
