@@ -1,5 +1,9 @@
 # Changes
 
+## 0.5.2 — DualSense Edge
+
+Map the back paddles in Controls and check each press with live indicators. Hold the left paddle to fast-forward, or tap the right paddle to toggle it. L3 and R3 now also support both modes.
+
 ## 0.5.1 — Release privacy
 
 Removed local source paths from release builds. The packaging check now rejects user paths, private files and external symlinks. No changes to gameplay or save locations.

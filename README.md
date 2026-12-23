@@ -3,9 +3,9 @@
   <h1>SORA</h1>
   <p>A native Nintendo 3DS emulator for Apple Silicon Macs.</p>
   <p>
-    <strong><a href="https://github.com/Kocunu/sora/releases/download/sora-v0.5.1/SORA-0.5.1-macOS-arm64.zip">Download SORA 0.5.1 for Mac</a></strong> ·
-    <a href="https://github.com/Kocunu/sora/releases/tag/sora-v0.5.1">Release notes</a> ·
-    <a href="https://github.com/Kocunu/sora/releases/download/sora-v0.5.1/SHA256SUMS.txt">SHA-256</a>
+    <strong><a href="https://github.com/Kocunu/sora/releases/download/sora-v0.5.2/SORA-0.5.2-macOS-arm64.zip">Download SORA 0.5.2 for Mac</a></strong> ·
+    <a href="https://github.com/Kocunu/sora/releases/tag/sora-v0.5.2">Release notes</a> ·
+    <a href="https://github.com/Kocunu/sora/releases/download/sora-v0.5.2/SHA256SUMS.txt">SHA-256</a>
   </p>
   <p>macOS 26 or later · English and German</p>
   <picture>
@@ -39,6 +39,7 @@ Start with **Metal** and **HD** for 4× internal resolution. Try **Vulkan** if a
 
 | Shortcut | Action |
 | --- | --- |
+| [DualSense Edge](docs/CONTROLS.md#dualsense-edge) | Hold the left paddle or tap the right to toggle fast-forward |
 | Tab / Hold Space | Toggle fast-forward / speed up until you release |
 | ⌘S / ⌘L | Quick save / quick load |
 | ⇧⌘X | Swap screens |
