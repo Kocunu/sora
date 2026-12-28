@@ -100,8 +100,8 @@ struct SoraCacheStatus: View {
     private nonisolated static func diskUsage(_ id: UInt64) -> Int64? {
         guard id != 0 else { return nil }
         let fm = FileManager.default
-        guard var root = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
-        for component in ["SORA", "enhanced", String(id)] {
+        var root = SoraLaunch.root
+        for component in ["enhanced", String(id)] {
             root.appendPathComponent(component, isDirectory: true)
             guard fm.fileExists(atPath: root.path) else { return 0 }
             guard (try? root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else { return nil }

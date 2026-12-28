@@ -187,7 +187,7 @@ struct SoraToolsView: View {
                 message = failure("tag")
                 return
             }
-            let folder = URL.applicationSupportDirectory.appendingPathComponent("SORA/amiibo")
+            let folder = SoraLaunch.root.appendingPathComponent("amiibo")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             guard folder.resolvingSymlinksInPath().path == folder.path else { throw CocoaError(.fileWriteNoPermission) }
             let dest = folder.appendingPathComponent(UUID().uuidString + ".bin")

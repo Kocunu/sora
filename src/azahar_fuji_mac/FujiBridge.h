@@ -10,6 +10,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// Set once during process startup, before initializing the core.
+FOUNDATION_EXPORT void SoraConfigureSession(NSURL* root, BOOL freshShaders);
+
 /// DualSense Edge. Bits 0-1 held, 2-3 latched presses, bit 8 full report received.
 FOUNDATION_EXPORT NSInteger SoraReadEdgePaddles(BOOL consume);
 

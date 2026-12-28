@@ -149,10 +149,22 @@ private struct MainContentView: View {
         }
         .background(MainWindowAccessor(gameSession: gameSession))
         .onAppear {
+            if SoraLaunch.singleGame && appDelegate.gameSession != nil { return }
             appDelegate.gameSession = gameSession
+            guard SoraLaunch.singleGame else { return }
+            DispatchQueue.main.async {
+                let game = FujiCoreController.shared().metadata(forROMPath: CommandLine.arguments[2])
+                gameSession.launchGame(game)
+                NSApp.activate(ignoringOtherApps: true)
+            }
         }
         .onChange(of: gameSession.isPlaying) { _, isPlaying in
             if !isPlaying {
+                DispatchQueue.main.async {
+                    if SoraLaunch.singleGame && !gameSession.isPlaying && gameSession.pendingGame == nil {
+                        NSApp.terminate(nil)
+                    }
+                }
                 autoPaused = false
                 tools = false
                 states.reset()
@@ -175,7 +187,6 @@ private struct MainContentView: View {
     }
 }
 
-@main
 struct AzaharFujiApp: App {
     @NSApplicationDelegateAdaptor(FujiAppDelegate.self) private var appDelegate
     @StateObject private var localization = LocalizationStore.shared
@@ -312,6 +323,8 @@ struct AzaharFujiApp: App {
 @MainActor
 final class FujiAppDelegate: NSObject, NSApplicationDelegate {
     weak var gameSession: GameSessionStore?
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { SoraLaunch.singleGame }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         FujiCoreController.shared().initializeCore()

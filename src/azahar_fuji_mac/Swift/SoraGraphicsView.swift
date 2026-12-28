@@ -100,7 +100,7 @@ struct SoraGraphicsView: View {
                 Toggle(tr("Asynchron laden", "Load asynchronously"), isOn: inverted($synchronous))
                     .disabled(preload)
                 Toggle(tr("Spieltexturen als PNG speichern", "Dump game textures as PNG"), isOn: $dump)
-                let directory = URL.applicationSupportDirectory.appending(path: "SORA/dump/textures")
+                let directory = SoraLaunch.root.appending(path: "dump/textures")
                 if FileManager.default.fileExists(atPath: directory.path) {
                     Button(tr("Exportordner im Finder öffnen", "Show dump folder in Finder")) {
                         NSWorkspace.shared.open(directory)

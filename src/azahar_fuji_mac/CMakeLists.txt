@@ -63,6 +63,7 @@ endif()
 
 add_library(fuji_swift STATIC EXCLUDE_FROM_ALL
     Swift/AppletSheetsView.swift
+    Swift/SoraLaunch.swift
     Swift/AzaharFujiApp.swift
     Swift/ControllerSettingsView.swift
     Swift/GameInspectorSheet.swift

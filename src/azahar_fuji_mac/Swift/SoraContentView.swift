@@ -147,7 +147,7 @@ struct SoraContentView: View {
         busy = true
         errorText = ""
         let title = String(format: "%016llX", game.titleID)
-        let root = URL.applicationSupportDirectory.appendingPathComponent("SORA")
+        let root = SoraLaunch.root
         do {
             let copy = try await Task.detached { () throws -> URL? in
                 let fm = FileManager.default
