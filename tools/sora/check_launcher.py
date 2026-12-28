@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 exe = Path(sys.argv[1]).resolve()
-with tempfile.TemporaryDirectory(prefix="SORA-launch-") as home:
+with tempfile.TemporaryDirectory(prefix="SORA-launch-", dir=Path.cwd()) as home:
     home = Path(home).resolve()
     env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home))
 

@@ -22,6 +22,8 @@
 
 SORA is ad hoc signed and has not been notarized by Apple. Bring your own compatible games. The download includes no games, keys, or firmware.
 
+Source builds can expose a [single-game launcher protocol](docs/LAUNCHER.md). Check bundle support before use.
+
 ## Tune each game
 
 Start with **Metal** and **HD** for 4× internal resolution. Try **Vulkan** if a scene looks wrong. You can also install HD texture packs, choose how the two screens fit your display, and save different settings for each game.
