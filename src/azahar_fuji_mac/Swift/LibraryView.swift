@@ -85,6 +85,7 @@ final class LibraryStore: ObservableObject {
     }
 
     var needsWelcome: Bool {
+        if SoraLaunch.singleGame { return false }
         let defaults = UserDefaults.standard
         return !defaults.bool(forKey: Self.didImportQtKey) && romDirectories.isEmpty &&
                defaults.object(forKey: "sora.knownROMs") == nil &&
@@ -97,6 +98,7 @@ final class LibraryStore: ObservableObject {
 
     @discardableResult
     func offerFolderImport() -> Bool {
+        if SoraLaunch.singleGame { return false }
         let defaults = UserDefaults.standard
         guard !defaults.bool(forKey: Self.didImportQtKey), romDirectories.isEmpty else { return false }
         defaults.set(true, forKey: Self.didImportQtKey)
@@ -202,6 +204,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func refresh() {
+        if SoraLaunch.singleGame { return }
         if isScanning || FujiCoreController.shared().isRunning() {
             return
         }
@@ -1684,7 +1687,7 @@ extension FujiGameMetadata {
 }
 
 private enum CoverStorage {
-    static let directory = URL.applicationSupportDirectory.appendingPathComponent("SORA/Covers")
+    static let directory = SoraLaunch.root.appendingPathComponent("Covers")
 
     static func url(for id: String) -> URL? {
         guard let uuid = UUID(uuidString: id) else { return nil }
@@ -1835,7 +1838,7 @@ private struct SoraCaptures: View {
         }
         .task {
             files = await Task.detached {
-                let folder = URL.applicationSupportDirectory.appending(path: "SORA/Screenshots")
+                let folder = SoraLaunch.root.appending(path: "Screenshots")
                 let all = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
                 return all.filter { $0.pathExtension.lowercased() == "png" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
             }.value

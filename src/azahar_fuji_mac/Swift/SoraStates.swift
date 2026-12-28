@@ -20,12 +20,12 @@ final class SoraStates: ObservableObject {
         guard let id = session.activeGame?.titleID else { return }
         request(Self.quickSlot(id), load: load, session: session)
     }
-    static let directory = URL.applicationSupportDirectory.appending(path: "SORA/states")
+    static let directory = SoraLaunch.root.appending(path: "states")
     static func url(_ id: UInt64, _ slot: Int) -> URL {
         directory.appending(path: String(format: "%016llX.%02d.cst", id, slot))
     }
     static func metadata(_ id: UInt64, _ slot: Int) -> String {
-        "sora.state." + url(id, slot).lastPathComponent
+        SoraLaunch.slotPrefix + url(id, slot).lastPathComponent
     }
     func reset() {
         pendingID = nil

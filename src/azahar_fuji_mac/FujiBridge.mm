@@ -2278,6 +2278,14 @@ NSString* InstallCheckedCIA(NSString* file, BOOL de, u64 expected, void (^progre
 }
 @end
 
+static NSURL* sessionRoot;
+static BOOL sessionFreshShaders;
+
+void SoraConfigureSession(NSURL* root, BOOL freshShaders) {
+    sessionRoot = [root copy];
+    sessionFreshShaders = freshShaders;
+}
+
 @implementation FujiCoreController
 
 + (instancetype)sharedController {
@@ -2378,7 +2386,7 @@ static OSStatus GlobalAudioTopologyListener(AudioObjectID /*object_id*/,
     NSURL* support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
                                                           inDomains:NSUserDomainMask].firstObject;
     NSURL* root = [support URLByAppendingPathComponent:@"SORA" isDirectory:YES];
-    [self initializeCoreAtRoot:root];
+    [self initializeCoreAtRoot:sessionRoot ?: root];
 }
 
 // The standalone smoke target supplies an isolated temporary directory.
@@ -2399,6 +2407,19 @@ static OSStatus GlobalAudioTopologyListener(AudioObjectID /*object_id*/,
     }
     const std::string user_dir = std::string(root.fileSystemRepresentation) + "/";
     FileUtil::SetUserPath(user_dir);
+    if (sessionFreshShaders) {
+        NSURL* directory = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
+                              URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+        if (![NSFileManager.defaultManager createDirectoryAtURL:directory
+                  withIntermediateDirectories:NO attributes:nil error:nil]) {
+            std::exit(73);
+        }
+        const std::string path(directory.fileSystemRepresentation);
+        FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, path);
+        if (FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) != path + "/") {
+            std::exit(66);
+        }
+    }
     if (FileUtil::GetUserPath(FileUtil::UserPath::UserDir) != user_dir ||
         !FileUtil::GetUserPath(FileUtil::UserPath::SDMCDir).starts_with(user_dir)) {
         [NSException raise:NSInternalInconsistencyException format:@"SORA storage unavailable"];

@@ -264,7 +264,7 @@ struct SoraSaveRecovery: View {
     private func refresh(restoring item: RecoveryItem? = nil) async {
         busy = true
         defer { busy = false }
-        let store = RecoveryStore(root: URL.applicationSupportDirectory.appendingPathComponent("SORA"),
+        let store = RecoveryStore(root: SoraLaunch.root,
                                   title: titleID, savePath: paths.saveDataPath, extraPath: paths.extdataPath)
         do {
             if let item {
@@ -300,7 +300,7 @@ struct SoraSaveRecovery: View {
                   : "Choose a destination for a new copy of the permanent SD save.")
         panel.prompt = importing ? (de ? "Importieren" : "Import") : (de ? "Exportieren" : "Export")
         guard panel.runModal() == .OK, let folder = panel.url else { return }
-        let store = RecoveryStore(root: URL.applicationSupportDirectory.appendingPathComponent("SORA"),
+        let store = RecoveryStore(root: SoraLaunch.root,
                                   title: titleID, savePath: paths.saveDataPath, extraPath: paths.extdataPath)
         busy = true
         message = ""

@@ -236,6 +236,10 @@ final class GameSessionStore: ObservableObject {
     }
 
     func launchGame(_ game: FujiGameMetadata) {
+        guard !SoraLaunch.singleGame || game.path == CommandLine.arguments[2] else {
+            lastErrorMessage = "Single-game session"
+            return
+        }
         guard !isTerminating else { return }
         lastErrorMessage = nil
         let wasRunning = isPlaying || isSwitching || FujiCoreController.shared().isRunning()
@@ -337,6 +341,7 @@ final class GameSessionStore: ObservableObject {
             }
         }
 
+        if SoraLaunch.singleGame { FileHandle.standardOutput.write(Data("SORA_STARTED\n".utf8)) }
         supportsStates = FujiCoreController.shared().supportsStates()
         switch FujiCoreController.shared().activeRenderer() {
         case 1: rendererName = "Vulkan"
@@ -529,7 +534,7 @@ final class GameSessionStore: ObservableObject {
 
     private func makeScreenshotDestinationURL() -> URL? {
         let fm = FileManager.default
-        let baseFolder = URL.applicationSupportDirectory.appending(path: "SORA/Screenshots")
+        let baseFolder = SoraLaunch.root.appending(path: "Screenshots")
         do {
             try fm.createDirectory(at: baseFolder, withIntermediateDirectories: true)
         } catch {

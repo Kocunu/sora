@@ -133,7 +133,7 @@ private struct PackStore: Sendable {
     let title: String
     let textures: Bool
     private var fm: FileManager { .default }
-    private var root: URL { URL.applicationSupportDirectory.appending(path: "SORA") }
+    private var root: URL { SoraLaunch.root }
     private var category: String { textures ? "textures" : "mods" }
     private var active: URL { root.appending(path: "load/\(category)/\(title)") }
     private var shelf: URL { root.appending(path: "Packs/\(category)/\(title)") }
@@ -142,7 +142,7 @@ private struct PackStore: Sendable {
     private func prepare() throws {
         guard title.count == 16, title.allSatisfy(\.isHexDigit), UInt64(title, radix: 16) != 0 else { throw PackIssue.wrongTitle }
         for destination in [shelf, active.deletingLastPathComponent()] {
-            var path = URL.applicationSupportDirectory
+            var path = SoraLaunch.root
             for part in destination.pathComponents.dropFirst(path.pathComponents.count) {
                 path.appendPathComponent(part)
                 if mkdir(path.path, 0o700) != 0 && errno != EEXIST { throw PackIssue.unsafe }
